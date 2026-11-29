@@ -2160,10 +2160,12 @@ def _extract_html(path: str) -> dict:
 
 def _strip_html_tags(raw_html: str) -> str:
     """Remove HTML tags and decode entities."""
-    # Any case, and `</script >` closes a block as it does in a browser.
-    flags = re.DOTALL | re.IGNORECASE
-    text = re.sub(r"<style\b[^>]*>.*?</style\b[^>]*>", "", raw_html, flags=flags)
-    text = re.sub(r"<script\b[^>]*>.*?</script\b[^>]*>", "", text, flags=flags)
+    # Any case, and `</script >` closes a block as it does in a browser. `</script-x>`
+    # does not: HTML ends a tag name only at whitespace, "/" or ">". ASCII, because
+    # IGNORECASE alone also takes "ſ" for "s".
+    flags = re.DOTALL | re.IGNORECASE | re.ASCII
+    text = re.sub(r"<style\b[^>]*>.*?</style(?=[\t\n\f\r />])[^>]*>", "", raw_html, flags=flags)
+    text = re.sub(r"<script\b[^>]*>.*?</script(?=[\t\n\f\r />])[^>]*>", "", text, flags=flags)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text)

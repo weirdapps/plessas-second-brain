@@ -26,3 +26,11 @@ def test_the_body_is_dropped(block):
 
 def test_text_outside_the_blocks_is_kept():
     assert _strip_html_tags("<p>the script &amp; style guide</p>") == "the script & style guide"
+
+
+@pytest.mark.parametrize("fake", ["</script-x>", "</script.>", "</script:a>", "</ſcript>"])
+def test_a_tag_browsers_do_not_accept_does_not_end_the_block(fake):
+    html = f"<script>a{fake}hidden</script>shown"
+    assert _strip_html_tags(html) == "shown"
+    html = html.replace("script", "style").replace("ſcript", "ſtyle")
+    assert _strip_html_tags(html) == "shown"

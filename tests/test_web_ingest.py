@@ -115,7 +115,7 @@ class TestIngestUrl:
             (result["email_id"],),
         ).fetchone()
         assert "Bitcoin Guide" in row[0]
-        assert "example.com" in row[1]
+        assert "Source: https://example.com/bitcoin-guide" in row[1].splitlines()
         assert row[2] == "Web Import"
         conn.close()
 
@@ -141,7 +141,7 @@ class TestIngestMarkdownWithFrontmatter:
             (result["email_id"],),
         ).fetchone()
         assert "My Great Article" in row[0]
-        assert "example.com" in row[1]
+        assert "Source: https://example.com" in row[1].splitlines()
         conn.close()
 
 
@@ -199,7 +199,7 @@ class TestIngestYoutube:
             (result["email_id"],),
         ).fetchone()
         assert "Learn Python" in row[0]
-        assert "youtube.com" in row[1]
+        assert "Source: https://www.youtube.com/watch?v=abc123" in row[1].splitlines()
         assert row[2] == "YouTube Import"
         conn.close()
 

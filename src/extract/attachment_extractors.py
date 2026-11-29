@@ -2160,8 +2160,10 @@ def _extract_html(path: str) -> dict:
 
 def _strip_html_tags(raw_html: str) -> str:
     """Remove HTML tags and decode entities."""
-    text = re.sub(r"<style[^>]*>.*?</style>", "", raw_html, flags=re.DOTALL)
-    text = re.sub(r"<script[^>]*>.*?</script>", "", text, flags=re.DOTALL)
+    # Any case, and `</script >` closes a block as it does in a browser.
+    flags = re.DOTALL | re.IGNORECASE
+    text = re.sub(r"<style\b[^>]*>.*?</style\b[^>]*>", "", raw_html, flags=flags)
+    text = re.sub(r"<script\b[^>]*>.*?</script\b[^>]*>", "", text, flags=flags)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
     text = re.sub(r"\s+", " ", text)

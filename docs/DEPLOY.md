@@ -372,6 +372,50 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.plessas.whatsapp-syn
 launchctl kickstart gui/$(id -u)/com.plessas.whatsapp-sync-vps   # the first push
 ```
 
+**Documents** (since 2026-11-11). On the **Mac that holds the OneDrive tree**, the
+push sends the files changed in `National` since its last success (the first run: since
+2026-10-07, `SB_DOCS_SINCE`) to `~/.second-brain/doc-inbox/National/` on the producer,
+and the nightly `sb-attachment-pass` ingests them (`reverse-ingest --remove-ingested
+--no-summary --replace-revisions`), skipping a file whose bytes a mail attachment holds. A
+newer revision of a file (same folder, same name less a dated `YYYYMMDDHHMM_` prefix)
+forgets the document its older revision became (`document_paths`, schema v43,
+`src/store/document_revisions.py`). The revisions stored before that are the owner's to
+forget once: `brain maint document-revisions` (a dry run; `--apply --backup PATH` forgets
+them, timers stopped as for `maint forget`):
+
+```bash
+install -m 755 scripts/wrappers/launchd/push-documents-to-vps.sh ~/.local/bin/
+sed -e "s|__HOME__|$HOME|g" scripts/wrappers/launchd/com.plessas.document-push-vps.plist \
+  > ~/Library/LaunchAgents/com.plessas.document-push-vps.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.plessas.document-push-vps.plist
+```
+
+The health report's Documents line is judged by the push's stamp (WARN after 2 days,
+STALE after 7, STALE at once on a failure marker newer than it).
+
+**Teams meeting transcripts** (since 2026-11-13). On the **Mac that holds the
+M365 CLI session**, the push runs `brain meetings-fetch` hourly: Microsoft Search lists
+every Teams recording and transcript file the owner can open, in his OneDrive and the
+organizers', and each new transcript is read through the SharePoint media API with a
+token minted from M365 CLI's cache (read only) and written as a JSON record. The
+records go to `~/.second-brain/meeting-transcript-inbox/` on the producer, and the nightly
+`sb-attachment-pass` stores them as documents (`brain meetings-ingest
+--remove-ingested`) before Phase 2 summarises them. `~/.second-brain/meeting-transcripts-fetched.json`
+on the Mac records what is settled (written, too short, no transcript, deleted or locked);
+delete it to fetch everything again, which the producer then holds as already stored.
+
+```bash
+install -m 755 scripts/wrappers/launchd/push-meeting-transcripts-to-vps.sh ~/.local/bin/
+sed -e "s|__HOME__|$HOME|g" scripts/wrappers/launchd/com.plessas.meeting-transcript-push-vps.plist \
+  > ~/Library/LaunchAgents/com.plessas.meeting-transcript-push-vps.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.plessas.meeting-transcript-push-vps.plist
+```
+
+The health report's Meetings line is judged by the push's stamp as Documents is; an expired
+M365 CLI session writes the failure marker ("log in to M365 again on the Mac") and turns it
+STALE. No retention: transcripts stay until `brain maint forget`, as Teams chats do (owner
+decision 2026-11-13, to revisit once the store holds two years).
+
 **First backfill**: `systemctl --user start sb-whatsapp-sync.service` on the
 producer once the first push has landed. Extraction is deadline-bounded (300 s a
 run), so a large first backlog drains over a few hourly runs; starting the
@@ -525,7 +569,7 @@ every subcommand.
 | `sb-conversation-sync` | 08:45, 14:45, 20:45 | `export-conversations --days 7`, `extract-conversations`, `ingest-session-notes` |
 | `sb-daily-sync` | 07:05 | `scripts/backup_db.py` (section 8), `sync` with a 900 s extraction slice, `action_lifecycle` |
 | `sb-noon-catchup` | 13:17 | `sync` with a 900 s extraction slice |
-| `sb-attachments` | 02:00 | `sb-attachment-pass.sh`: `register-attachments`, Phase 1 (900 s), Phase 2 (1,800 s), `process-images --limit 500`, `process-sharepoint`, the orphan reaper, `sweep-files`, `mail-reconcile --since 7d` |
+| `sb-attachments` | 02:00 | `sb-attachment-pass.sh`: the document inbox (`reverse-ingest`), the meeting transcript inbox (`meetings-ingest`), `register-attachments`, Phase 1 (900 s), Phase 2 (1,800 s), `process-images --limit 500`, `process-sharepoint`, the orphan reaper, `sweep-files`, `mail-reconcile --since 7d` |
 | `sb-auth-watch` | every 4 hours, before each `sb-outlook-sync` run, and whenever a pushed credential file changes (`sb-creds-arrived.path`) | `sb-auth-watch.sh`: checks the Outlook, Teams and gcloud credentials, clears the sentinels they no longer justify, and queues the syncs those held back or that ended failed waiting on a credential that now probes healthy |
 | `sb-health-check` | 23:50 | `scripts/health_check.py --fix --email-if-issues`, then the freshness ping (section 7) |
 | `sb-topic-pages` | 03:30 | `topic-pages`: the live topics' pages with new evidence (below) |
@@ -752,7 +796,8 @@ itself. `sb-backfill.sh` reads each command's dry run first (`maint topic-regist
 --limit 1`, its emails, copy chunks and summaries left), then runs one batch of what is
 left:
 
-1. `maint topic-registry --limit 5000 --llm-calls 20 --apply`, while topics are unplaced;
+1. `maint topic-registry --limit 25000 --llm-calls 20 --apply`, while topics are unplaced
+   (about 12 minutes a batch: 5,000 took 2.5 on 2026-11-11);
 2. `maint vectors-backfill --apply --limit 2000`, while email or copy chunks are left,
    and only then `maint vectors-backfill --apply --summaries --limit 5000`.
 
@@ -828,7 +873,9 @@ pipeline itself. STALE in any of them fails the freshness ping, like any other S
 | Golden query | One keyword search and two semantic ones for a fixed phrase, through the store's own search functions: the semantic email search's mode (`search` with `search_type` semantic) and `recall`'s semantic provider, reported as `semantic` and `recall_semantic`. Any semantic status but `ok` (`keyword_seeded`, `unavailable`) is looked at again 20 s later: one that clears is a WARN, one that persists is STALE. WARN when the phrase finds nothing or no index exists. | `BRAIN_HEALTH_QUERY`, else `BRAIN_USER_ROLE`, else `BRAIN_USER_NAME` |
 | Attachment lag | The oldest attachment waiting for its text, and the oldest text waiting for a summary. WARN past a day. The MCP `stats` tool returns the same counts and ages. | |
 | Backups | The newest `brain-*.db` snapshot and the newest `brain-*.db.zst.enc` archive, STALE past 26 h; the last restore drill, WARN past 35 days ([`RESTORE.md`](RESTORE.md)). Not judged on a replica. | `BRAIN_BACKUP_DIR` (default `$BRAIN_DATA_DIR/backups`), `BRAIN_BACKUP_OFFSITE_DIR` (default its `offsite`), `BRAIN_RESTORE_DRILL_STAMP` |
+| Restic | The newest `backup completed <time>` line that `restic-backup.service` (a root system unit) wrote to the journal in the last 7 days, read with `journalctl -u` (the health check's user needs the `systemd-journal` or `adm` group). STALE past 36 h, or when there is none; WARN when the journal cannot be read. Not judged on a host without the unit. | |
 | Mail loss | Messages the export gave up fetching, and staging batches quarantined as unreadable. WARN on any quarantined batch, and on a message given up in the last week; the cursor files keep their give-ups for good, so older ones are reported, not warned on. | Read from `state/mail_loss.json` while it is under two days old, else counted from the cursor files |
+| Job runs | The `job_runs` ledger: runs (stage `run`) that failed in the last 24 h, by job and count, and runs still `running` 12 h after they started (a run killed by SIGKILL stays open for ever). WARN on either. Not judged on a store without the table. | |
 | News | STALE when the newest digest news-reader wrote more than 2 h 30 min ago is not in the store: the news run stages at :50 on even hours and loads in the same run, so a digest arrives within about 2 h 17 min. Also STALE when the newest upstream item is 12 h ahead of the newest ingested one, the old rule, which at 23:50 could only catch a pipeline dead since before noon. | `BRAIN_NEWS_DB` |
 
 Two sections follow SCHEDULED JOBS, outside the block the freshness ping reads, since
@@ -1243,7 +1290,10 @@ it at batch rates.
 A `git pull` changes the code and nothing else. `scripts/deploy.sh` does the rest, as one
 reconciliation: run it from the checkout after a pull (the reference deployment's hourly
 pull runs it as the repository's hook whenever new commits arrive), and run it again at
-any time, since a second run changes nothing. In order, it stops at the first step that
+any time, since a second run changes nothing. That hourly pull goes through
+`scripts/deploy-gate.sh pull`, which fast-forwards only to the newest commit of master
+whose required CI checks all passed on GitHub (read with `gh api`), holds a newer one, and
+fails once a held commit is two hours old; its header lists the verdicts. In order, it stops at the first step that
 fails and exits non-zero, and logs to `~/.second-brain/logs/deploy.log`:
 
 1. `uv sync --frozen --no-dev --inexact` into `UV_PROJECT_ENVIRONMENT`

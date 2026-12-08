@@ -70,6 +70,12 @@ DB_PULL_STAMP = STATE_DIR / "db-pull.stamp"
 # job failing on every run would emit no signal until its window expired.
 WHATSAPP_SYNC_STAMP = STATE_DIR / "whatsapp-sync.stamp"
 WHATSAPP_SYNC_FAIL = STATE_DIR / "whatsapp-sync.fail"
+DOCUMENT_PUSH_STAMP = STATE_DIR / "document-push.stamp"
+DOCUMENT_PUSH_FAIL = STATE_DIR / "document-push.fail"
+# The Mac's Teams transcript push (push-meeting-transcripts-to-vps.sh, since 2026-11-13).
+MEETING_TRANSCRIPT_PUSH_STAMP = STATE_DIR / "meeting-transcript-push.stamp"
+MEETING_TRANSCRIPT_PUSH_FAIL = STATE_DIR / "meeting-transcript-push.fail"
+TRANSCRIPT_SENDER = "teams-transcript@documents.local"  # src/export/teams_transcripts.py
 WHATSAPP_SNAPSHOT_PATH = WHATSAPP_SNAPSHOT
 
 # Upstream news database — same path `brain news-sync` reads (honours BRAIN_NEWS_DB).
@@ -150,6 +156,8 @@ STALE_THRESHOLDS = {
     # STALE and fails the freshness ping.
     "whatsapp_push_warn": timedelta(hours=24),
     "whatsapp_push": timedelta(days=7),
+    "document_push_warn": timedelta(days=2),
+    "document_push": timedelta(days=7),
     "attachments_llm": timedelta(days=3),
     # The Mac's own pull. The plist fires 16x/day from 07:45 to 22:45, so the
     # widest legitimate gap is the 22:45 -> 07:45 overnight window; eleven hours
@@ -169,6 +177,13 @@ STALE_THRESHOLDS = {
     "backup_offsite": timedelta(hours=26),
     # A restore drill is a person's job, monthly at best: a WARN past five weeks.
     "restore_drill_warn": timedelta(days=35),
+    # restic-backup.service runs once a night (timer about 02:45), so at 23:50 the last
+    # good one is about 21 hours old. Past a day and a half a night was missed.
+    "restic": timedelta(hours=36),
+    # job_runs: a failed run is news for a day; a run still 'running' after twelve hours
+    # was killed (SIGKILL leaves the row open for ever) or is stuck. WARN only.
+    "job_runs_failed": timedelta(hours=24),
+    "job_run_hung_warn": timedelta(hours=12),
     # The 02:00 pass rewrites the mail-loss counts; an older file is not trusted.
     "mail_loss_file": timedelta(hours=48),
     # A message given up this recently is news; an older give-up is history.
@@ -1142,6 +1157,163 @@ def backups_detail(c: dict) -> str:
     return f" ({'; '.join(parts)})" if parts else ""
 
 
+# The nightly restic run: a ROOT system unit, not one of the sb-* user units, whose script
+# (restic-backup.sh) logs "backup completed <ISO time>" when it succeeds. The health check's
+# user reads the system journal through the systemd-journal group, with no sudo.
+RESTIC_UNIT = "restic-backup.service"
+RESTIC_DONE = "backup completed "
+# How far back the journal is read: a week of nights, so a dead backup reads as days old.
+RESTIC_LOOKBACK = timedelta(days=7)
+
+
+def _restic_completions(text: str) -> list[datetime]:
+    """The times named by the "backup completed <ISO time>" lines; a line without one is
+    skipped, so only a stated time counts as a backup."""
+    stamps = []
+    for line in text.splitlines():
+        if RESTIC_DONE not in line:
+            continue
+        words = line.split(RESTIC_DONE, 1)[1].split()
+        when = _utc(words[0]) if words else None
+        if when is not None:
+            stamps.append(when)
+    return stamps
+
+
+def check_restic(run=None, now=None):
+    """Age of the newest restic backup, from the "backup completed" line its unit logs.
+
+    restic ran every night and nothing read its journal, so a repository that stopped
+    accepting snapshots would have gone unseen like the backups before check_backups.
+    STALE past a day and a half, or with no completed backup in the last week, which fails
+    the freshness ping. A host without the unit (a replica, a Mac, CI) is not judged. A
+    journal that cannot be read is a WARN; nothing here raises into the report.
+    """
+    run = run or subprocess.run
+    now = now or datetime.now(UTC)
+    row: dict = {"name": "Restic", "total": "?", "age": None}
+    try:
+        unit = run(
+            [systemctl_bin(), "cat", RESTIC_UNIT], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {**row, "status": "N/A", "note": "no systemctl on this host"}
+    if unit.returncode != 0:
+        return {**row, "status": "N/A", "note": f"no {RESTIC_UNIT} on this host"}
+    since = now - RESTIC_LOOKBACK
+    cmd = [
+        _journalctl_bin(),
+        "-u",
+        RESTIC_UNIT,
+        f"--since=@{int(since.timestamp())}",
+        "-o",
+        "cat",
+        "--no-pager",
+    ]
+    try:
+        result = run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {
+            **row,
+            "status": "WARN",
+            "note": f"the journal could not be read ({type(e).__name__})",
+        }
+    if result.returncode != 0:
+        return {
+            **row,
+            "status": "WARN",
+            "note": f"the journal could not be read (exit {result.returncode})",
+        }
+    stamps = _restic_completions(result.stdout or "")
+    if not stamps:
+        days = RESTIC_LOOKBACK.days
+        return {
+            **row,
+            "total": 0,
+            "status": "STALE",
+            "note": f"no '{RESTIC_DONE.strip()}' in the journal for {days} days",
+        }
+    age = max(timedelta(0), now - max(stamps))
+    stale = age > STALE_THRESHOLDS["restic"]
+    return {
+        **row,
+        "total": len(stamps),
+        "age": age,
+        "note": f"newest backup {format_age(age)} old" if stale else None,
+        "status": "STALE" if stale else "OK",
+    }
+
+
+def check_job_runs(db, now=None):
+    """The job_runs ledger (issue 173): runs that failed in the last day, and runs still
+    'running' twelve hours after they started.
+
+    Every `brain` command opens a run and closes it ok or failed, so a failure shows here
+    even when the unit's next run made it good, and a run its unit killed with SIGKILL stays
+    'running' until the next run on its host closes it (job_runs._reap). Both are a WARN
+    naming the jobs. Read only, judged on the stamps; a
+    store without the table is not judged.
+    """
+    now = now or datetime.now(UTC)
+    row: dict = {"name": "Job runs", "total": "?", "age": None}
+    try:
+        held = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'job_runs'"
+        ).fetchone()
+        if not held:
+            return {**row, "status": "N/A", "note": "no job_runs table in this store"}
+        started = instant_sql("started_at")
+        day = (now - STALE_THRESHOLDS["job_runs_failed"]).isoformat()
+        hung_before = (now - STALE_THRESHOLDS["job_run_hung_warn"]).isoformat()
+        total, newest = db.execute(
+            f"SELECT COUNT(*), {iso_sql(f'MAX({started})')} FROM job_runs"
+            f" WHERE stage = 'run' AND {started} >= julianday(?)",
+            (day,),
+        ).fetchone()
+        failed = dict(
+            db.execute(
+                f"SELECT job, COUNT(*) FROM job_runs WHERE stage = 'run' AND status = 'failed'"
+                f" AND {started} >= julianday(?) GROUP BY job ORDER BY COUNT(*) DESC, job",
+                (day,),
+            ).fetchall()
+        )
+        hung = [
+            {"job": job, "started_at": at, "host": host, "pid": pid}
+            for job, at, host, pid in db.execute(
+                f"SELECT job, started_at, host, pid FROM job_runs WHERE stage = 'run'"
+                f" AND status = 'running' AND {started} < julianday(?) ORDER BY {started}",
+                (hung_before,),
+            ).fetchall()
+        ]
+    except sqlite3.Error as e:
+        return {**row, "status": "WARN", "note": f"unreadable: {e}"}
+    newest_at = _utc(newest)
+    if newest_at is not None:
+        row["age"] = max(timedelta(0), now - newest_at)
+    parts = []
+    if failed:
+        parts.append(
+            "failed in the last 24h: " + ", ".join(f"{job} {n}" for job, n in failed.items())
+        )
+    if hung:
+        parts.append(
+            "running for over 12h: "
+            + ", ".join(
+                f"{h['job']} since {str(h['started_at'])[:16]}"
+                + (f" (pid {h['pid']} on {h['host']})" if h["pid"] else "")
+                for h in hung
+            )
+        )
+    return {
+        **row,
+        "total": total,
+        "failed": failed,
+        "hung": hung,
+        "note": "; ".join(parts) or None,
+        "status": "WARN" if parts else "OK",
+    }
+
+
 MAIL_LOSS_FILE = "mail_loss.json"
 
 
@@ -2058,20 +2230,84 @@ def check_sharepoint_token(path: Path = SHAREPOINT_SESSION, now: datetime | None
     }
 
 
-def check_documents(db):
+def check_documents(db, stamp: Path | None = None, fail_marker: Path | None = None, now=None):
+    """Documents held, judged by the Mac's document push (push-documents-to-vps.sh, since
+    2026-11-11): its stamp says when it last reached the producer, and a failure marker
+    newer than that outranks it. The newest document's date is no gate: a quiet week
+    files nothing, and the push still runs every 6 hours. No stamp is WARN, never OK:
+    a push that was never installed cannot be told from one that died before its first run.
+    """
+    stamp = DOCUMENT_PUSH_STAMP if stamp is None else Path(stamp)
+    fail_marker = DOCUMENT_PUSH_FAIL if fail_marker is None else Path(fail_marker)
+    now = now or datetime.now(UTC)
     total = db.execute("SELECT COUNT(*) FROM emails WHERE message_id < 0").fetchone()[0]
     latest = db.execute("SELECT MAX(date_received) FROM emails WHERE message_id < 0").fetchone()[0]
+    try:
+        pushed_at = _utc(Path(stamp).read_text(errors="replace").strip())
+    except OSError:
+        pushed_at = None
+    push_age = None if pushed_at is None else max(timedelta(0), now - pushed_at)
+    failing, reason = _read_push_failure(fail_marker, pushed_at)
+    if failing:
+        status, note = "STALE", (f"push FAILING: {reason}" if reason else "push FAILING")
+    elif push_age is None:
+        status, note = "WARN", "document push never recorded here"
+    elif push_age > STALE_THRESHOLDS["document_push"]:
+        status, note = "STALE", "no document push for over a week"
+    elif push_age > STALE_THRESHOLDS["document_push_warn"]:
+        status, note = "WARN", "no document push for over 2 days: the Mac may be asleep or away"
+    else:
+        status, note = "OK", None
     return {
         "name": "Documents",
         "total": total,
         "latest": latest,
         "age": _age(latest),
-        # Deliberately not a staleness gate. OneDrive ingestion (the reverse-ingest scan
-        # and the laptop push) was retired on 2026-10-07, so what is left here is the
-        # frozen OneDrive documents plus the session notes and web imports that still
-        # arrive, and none of them has a cadence worth paging on. The age is exposed
-        # for the report only.
-        "status": "OK",
+        "note": note,
+        "stale": status == "STALE",
+        "push_failing": failing,
+        "status": status,
+    }
+
+
+def check_meetings(db, stamp: Path | None = None, fail_marker: Path | None = None, now=None):
+    """Teams meeting transcripts held, judged by the Mac's transcript push
+    (push-meeting-transcripts-to-vps.sh, hourly, since 2026-11-13) as Documents is by its push: a
+    week with no meeting transcribed stores nothing and is no fault, while a push that
+    stopped, or a fetch that fails (an expired M365 CLI session writes the failure marker
+    with its reason), is. The same thresholds as the document push: the Mac sleeps."""
+    stamp = MEETING_TRANSCRIPT_PUSH_STAMP if stamp is None else Path(stamp)
+    fail_marker = MEETING_TRANSCRIPT_PUSH_FAIL if fail_marker is None else Path(fail_marker)
+    now = now or datetime.now(UTC)
+    total, latest = db.execute(
+        "SELECT COUNT(*), MAX(date_received) FROM emails WHERE sender_address = ?",
+        (TRANSCRIPT_SENDER,),
+    ).fetchone()
+    try:
+        pushed_at = _utc(Path(stamp).read_text(errors="replace").strip())
+    except OSError:
+        pushed_at = None
+    push_age = None if pushed_at is None else max(timedelta(0), now - pushed_at)
+    failing, reason = _read_push_failure(fail_marker, pushed_at)
+    if failing:
+        status, note = "STALE", (f"push FAILING: {reason}" if reason else "push FAILING")
+    elif push_age is None:
+        status, note = "WARN", "transcript push never recorded here"
+    elif push_age > STALE_THRESHOLDS["document_push"]:
+        status, note = "STALE", "no transcript push for over a week"
+    elif push_age > STALE_THRESHOLDS["document_push_warn"]:
+        status, note = "WARN", "no transcript push for over 2 days: the Mac may be asleep or away"
+    else:
+        status, note = "OK", None
+    return {
+        "name": "Meetings",
+        "total": total,
+        "latest": latest,
+        "age": _age(latest),
+        "note": note,
+        "stale": status == "STALE",
+        "push_failing": failing,
+        "status": status,
     }
 
 
@@ -3062,7 +3298,7 @@ def build_report(checks, jobs, logs, sentinels, fix_actions, wrappers=None, auth
                     f" {c.get('semantic_rows', 0)}, query embeddings via {c.get('embed_backend')})"
                 )
             )
-        elif c["name"] == "Mail loss" and c.get("note"):
+        elif c["name"] in ("Mail loss", "Restic", "Job runs") and c.get("note"):
             extra = f" ({c['note']})"
         elif c["name"] == "Inline Images":
             # Counts, not a percentage. The old "87% classified" was a ceiling,
@@ -3362,15 +3598,34 @@ def freshness_verdict(checks, sentinels):
     return True, f"{len(checks)} sources fresh"
 
 
+def _hc_post(url: str, data: bytes, attempts: int = 4, timeout: float = 10) -> None:
+    """POST ``data`` to a Healthchecks ping URL: up to ``attempts`` tries, ``timeout``
+    seconds each, a growing pause between them. Raises the last error.
+
+    urllib, not curl: curl took the URL in argv, where every process listing on the
+    host could read the ping key (security audit 2026-11-01).
+    """
+    for attempt in range(attempts):
+        try:
+            request = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                response.read()
+            return
+        except (urllib.error.URLError, OSError) as e:
+            client_error = isinstance(e, urllib.error.HTTPError) and e.code < 500
+            if client_error or attempt == attempts - 1:
+                raise
+            time.sleep(attempt + 1)
+
+
 def ping_freshness(ok, detail, slug=FRESHNESS_SLUG, create=False):
     """Fire-and-forget freshness ping. Never raises, never changes the exit code.
 
-    Same curl invocation as hc-success@.service, so the retry and timeout
-    behaviour is identical to every other ping on the box. `create` provisions a
-    check that does not exist yet, as sb-auth-watch.sh does for its own slugs.
+    A POST of ``detail`` with retries (:func:`_hc_post`). `create` provisions a check
+    that does not exist yet, as sb-auth-watch.sh does for its own slugs.
 
-    curl's own stderr is never printed: -fsS writes the failing URL into it, and
-    that URL carries the Healthchecks ping key. Only the exit code is logged.
+    An error's text is never printed: it can carry the URL, and that URL carries the
+    Healthchecks ping key. Only the HTTP status or the error's type is logged.
     """
     base = os.environ.get("HC_PING_URL")
     if not base:
@@ -3379,30 +3634,12 @@ def ping_freshness(ok, detail, slug=FRESHNESS_SLUG, create=False):
 
     url = f"{base.rstrip('/')}/{slug}" + ("" if ok else "/fail") + ("?create=1" if create else "")
     try:
-        result = subprocess.run(
-            [
-                "curl",
-                "-fsS",
-                "-m",
-                "10",
-                "--retry",
-                "3",
-                "-o",
-                "/dev/null",
-                "--data-binary",
-                "@-",
-                url,
-            ],
-            input=detail[:10000],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+        _hc_post(url, detail[:10000].encode("utf-8"))
+    except urllib.error.HTTPError as e:
+        print(f"Freshness ping failed: HTTP {e.code}", file=sys.stderr)
+        return False
     except Exception as e:
         print(f"Freshness ping failed: {type(e).__name__}", file=sys.stderr)
-        return False
-    if result.returncode != 0:
-        print(f"Freshness ping failed: curl exit {result.returncode}", file=sys.stderr)
         return False
     return True
 
@@ -3716,13 +3953,16 @@ def main():
         # Its own connection, as the MCP tools open one; it also loads the whole index.
         check_golden_query(),
         check_documents(db),
+        check_meetings(db),
         check_whatsapp(db),
         check_news(db),
         check_sharepoint(db),
         check_sharepoint_token(),
         check_llm_spend(db),
         check_backups(),
+        check_restic(),
         check_mail_loss(),
+        check_job_runs(db),
     ]
     db.close()
 

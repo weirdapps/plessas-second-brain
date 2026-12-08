@@ -856,12 +856,54 @@ def cmd_sharepoint_refused(args):
     )
 
 
+def cmd_meetings_fetch(args):
+    """Write each Teams transcript not fetched before to the outbox (the Mac; no store
+    touched). src/export/teams_transcripts.py. Exit 2: the M365 CLI session is gone."""
+    from src.export import teams_transcripts as tt
+
+    try:
+        counts = tt.fetch_new(tt.Api(tt.TokenSource()), args.outbox, args.state)
+    except tt.AuthRequired as e:
+        print(f"meetings-fetch: {e}", file=sys.stderr)
+        sys.exit(2)
+    except tt.TranscriptError as e:  # the search itself failed: nothing was read
+        print(f"meetings-fetch: search failed: {e}", file=sys.stderr)
+        sys.exit(4)
+    print("meetings-fetch: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    if code := tt.exit_code(counts):
+        sys.exit(code)
+
+
+def cmd_meetings_ingest(args):
+    """Store the transcript records in the inbox as documents (the producer); Phase 2 of
+    the attachment pass summarises them. src/export/teams_transcripts.py."""
+    from src.export.teams_transcripts import ingest_inbox
+    from src.store.schema import ensure_schema, get_connection
+
+    inbox = Path(args.inbox).expanduser()
+    if not inbox.is_dir():
+        print(f"meetings-ingest: no inbox at {inbox}; nothing to do")
+        return
+    conn = get_connection(str(args.db))
+    try:
+        ensure_schema(conn)
+        counts = ingest_inbox(conn, inbox, remove=args.remove_ingested)
+    finally:
+        conn.close()
+    print("meetings-ingest: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
+    if counts["failed"]:
+        sys.exit(1)
+
+
 def cmd_reverse_ingest(args):
     """Scan the directories you name, dedup latest-version-per-logical-name, ingest survivors.
 
     Explicit paths only. The scheduled scan of the OneDrive document trees was retired on
     2026-10-07: document text comes from mail, and a file saved from mail into those trees
-    was ingested a second time as a twin of its attachment.
+    was ingested a second time as a twin of its attachment. ingest_document now skips a
+    file whose bytes a mail attachment holds (attachments.sha256), so the Mac pushes the
+    files changed since its last run to a document inbox, which sb-attachment-pass reads
+    with --remove-ingested --no-summary (2026-11-11).
     """
     from src.extract.attachment_pipeline import ingest_document, run_phase1, run_phase2
     from src.ingest.reverse_scan import scan_roots, select_files_to_ingest, topic_label
@@ -897,25 +939,61 @@ def cmd_reverse_ingest(args):
     new_attachment_ids: list[int] = []
     already = 0
     failed = 0
+    remove = getattr(args, "remove_ingested", False)
+    done: list[Path] = [p for p in scanned if p not in set(selected)] if remove else []
+    # The document inbox: a newer revision replaces the older (src/store/document_revisions.py).
+    revisions = None
+    older = replaced = 0
+    if getattr(args, "replace_revisions", False):
+        from src.store import document_revisions
+        from src.store.schema import ensure_schema, get_connection
 
-    for path in selected:
-        label = topic_label(path, roots)
-        if args.verbose:
-            print(f"  ingest: {path}  (source={label})")
-        try:
-            result = ingest_document(str(path), db_path=db_path, source=label)
-            if result.get("skipped"):
-                already += 1
-                continue
-            new_attachment_ids.append(result["attachment_id"])
-        except Exception as e:
-            failed += 1
-            print(f"  FAIL {path}: {e}", file=sys.stderr)
+        revisions = get_connection(db_path)
+        ensure_schema(revisions)
+
+    try:
+        for path in selected:
+            label = topic_label(path, roots)
+            if args.verbose:
+                print(f"  ingest: {path}  (source={label})")
+            try:
+                if revisions is not None and document_revisions.newer_held(revisions, label, path):
+                    done.append(path)
+                    older += 1
+                    continue
+                result = ingest_document(str(path), db_path=db_path, source=label)
+                done.append(path)
+                if revisions is not None:
+                    replaced += document_revisions.replace_older(
+                        revisions, label, path.name, result
+                    )
+                if result.get("skipped"):
+                    already += 1
+                    continue
+                new_attachment_ids.append(result["attachment_id"])
+            except Exception as e:
+                failed += 1
+                print(f"  FAIL {path}: {e}", file=sys.stderr)
+    finally:
+        if revisions is not None:
+            revisions.close()
 
     print(
         f"Ingest: {len(new_attachment_ids)} newly created, "
         f"{already} already in DB, {failed} failed."
     )
+    if revisions is not None:
+        print(f"Revisions: {replaced} older forgotten, {older} file(s) older than the one held.")
+    if remove:
+        # ingest_document keeps its own copy, so a file stored, held already or superseded
+        # by a later version has served; a failed one stays for the next run.
+        for path in done:
+            path.unlink(missing_ok=True)
+        for root in roots:
+            for folder in sorted(root.rglob("*"), key=lambda d: len(d.parts), reverse=True):
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
+        print(f"Removed: {len(done)} file(s) from the inbox.")
 
     if new_attachment_ids:
         # Phase 1 = local text extraction (PDF/Word/Excel/PPT parsers).
@@ -930,6 +1008,9 @@ def cmd_reverse_ingest(args):
             f"skipped={p1.get('skipped', 0)}"
         )
 
+        if getattr(args, "no_summary", False):
+            print("Phase 2: left to the attachment pass (--no-summary).")
+            return int(failed > 0)
         print(f"Phase 2: LLM-summarizing extracted attachments with {args.workers} workers...")
         p2 = run_phase2(
             db_path=db_path,
@@ -943,6 +1024,9 @@ def cmd_reverse_ingest(args):
         )
     else:
         print("Phases 1+2: nothing new to process.")
+    # A file that failed stays in the inbox for the next run: the stage must say so, or a
+    # file that fails every night is retried for ever under a green run.
+    return int(failed > 0)
 
 
 def cmd_export_conversations(args):
@@ -1979,6 +2063,8 @@ READ_ONLY_COMMANDS = frozenset(
         # run reads; without it each refuses on a replica itself (exit 2).
         "mail-times",
         "mail-attachments",
+        # Writes an outbox of Teams transcripts on the Mac and never opens the store.
+        "meetings-fetch",
     }
 )
 
@@ -2798,7 +2884,56 @@ def main():
         action="store_true",
         help="Per-file log lines",
     )
+    parser_reverse.add_argument(
+        "--remove-ingested",
+        action="store_true",
+        help="Delete each file once stored, held already or superseded (an inbox; failures stay)",
+    )
+    parser_reverse.add_argument(
+        "--no-summary",
+        action="store_true",
+        help="Stop after text extraction; the attachment pass's Phase 2 summarises",
+    )
+    parser_reverse.add_argument(
+        "--replace-revisions",
+        action="store_true",
+        help="A newer revision of a file (same folder and name) forgets the older document "
+        "(the document inbox; src/store/document_revisions.py)",
+    )
     parser_reverse.set_defaults(func=cmd_reverse_ingest)
+
+    # Teams meeting transcripts: fetched on the Mac, ingested on the producer
+    state_home = Path.home() / ".second-brain"
+    parser_tfetch = subparsers.add_parser(
+        "meetings-fetch",
+        help="Write the Teams transcripts not fetched before to an outbox (Mac; reads no store)",
+    )
+    parser_tfetch.add_argument(
+        "--outbox",
+        type=Path,
+        default=state_home / "meeting-transcript-outbox",
+        help="Records go here",
+    )
+    parser_tfetch.add_argument(
+        "--state",
+        type=Path,
+        default=state_home / "meeting-meetings-fetched.json",
+        help="The items settled before (written, too short, no transcript)",
+    )
+    parser_tfetch.set_defaults(func=cmd_meetings_fetch)
+    parser_tingest = subparsers.add_parser(
+        "meetings-ingest",
+        help="Store the transcript records in an inbox as documents (producer)",
+    )
+    parser_tingest.add_argument(
+        "--inbox", type=Path, default=Path.home() / ".second-brain" / "meeting-transcript-inbox"
+    )
+    parser_tingest.add_argument(
+        "--remove-ingested",
+        action="store_true",
+        help="Delete each record once stored or held (failures stay)",
+    )
+    parser_tingest.set_defaults(func=cmd_meetings_ingest)
 
     # Load command
     parser_load = subparsers.add_parser("load", help="Load extractions into database")
@@ -3291,6 +3426,10 @@ def main():
     from src.store.retention import add_maint_parsers as add_retention_parsers
 
     add_retention_parsers(maint_subparsers)
+    # document-revisions: forget the older revisions stored before (schema v43).
+    from src.store.document_revisions import add_maint_parsers as add_revision_parsers
+
+    add_revision_parsers(maint_subparsers)
     # forget-floor: the date floor per source a forget --apply sets (issue 286).
     from src.store.forget_floor import add_maint_parsers as add_floor_parsers
 

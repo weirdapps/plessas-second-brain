@@ -7,18 +7,14 @@ def test_extracts_contoso_sharepoint_url():
     """Extract SharePoint URL from anchor tag."""
     html = '<a href="https://contoso.sharepoint.com/sites/Team/Shared/report.xlsx">link</a>'
     urls = extract_sharepoint_urls(html)
-    assert len(urls) == 1
-    assert "contoso.sharepoint.com" in urls[0]
-    assert "report.xlsx" in urls[0]
+    assert urls == ["https://contoso.sharepoint.com/sites/Team/Shared/report.xlsx"]
 
 
 def test_extracts_personal_sharepoint_url():
     """Extract bare SharePoint URL from personal OneDrive."""
     html = "Check this: https://contoso-my.sharepoint.com/personal/user/doc.pdf"
     urls = extract_sharepoint_urls(html)
-    assert len(urls) == 1
-    assert "contoso-my.sharepoint.com" in urls[0]
-    assert "doc.pdf" in urls[0]
+    assert urls == ["https://contoso-my.sharepoint.com/personal/user/doc.pdf"]
 
 
 def test_deduplicates():

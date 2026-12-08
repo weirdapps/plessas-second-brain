@@ -152,6 +152,48 @@ def record(
         conn.execute("DELETE FROM person_mentions WHERE person_id = ?", (person_id,))
 
 
+def has_hard_identifier(conn: sqlite3.Connection, person_id: int) -> bool:
+    """Whether the person holds an address, MRI, JID or phone: an identity, not a mention."""
+    return (
+        conn.execute(
+            f"SELECT 1 FROM person_identifiers WHERE person_id = ? AND kind IN ({_HARD_SQL})",  # noqa: S608
+            (person_id,),
+        ).fetchone()
+        is not None
+    )
+
+
+TRUSTED_MIN_EMAILS = 3
+
+
+def owner_domains() -> frozenset[str]:
+    """The domains of the owner's whole addresses (BRAIN_USER_EMAIL_PATTERN): an address
+    at one of them is a colleague's."""
+    from src import config
+    from src.store.owner import owner_addresses
+
+    return frozenset(a.partition("@")[2] for a in owner_addresses(config.USER_EMAIL_PATTERN)[0])
+
+
+def trusted_address(conn: sqlite3.Connection, person_id: int) -> bool:
+    """Whether the person's address may absorb a name-only row by itself (auto_merge): it is
+    at a domain of one of the owner's addresses, or it has been the sender or a recipient of
+    at least TRUSTED_MIN_EMAILS emails. One outside mail whose display name matches a
+    colleague's is not yet that colleague, and its pairs wait for the owner."""
+    row = conn.execute("SELECT email FROM people WHERE id = ?", (person_id,)).fetchone()
+    address = (row[0] or "").strip().lower() if row else ""
+    if "@" not in address:
+        return False
+    if address.partition("@")[2] in owner_domains():
+        return True
+    seen = conn.execute(
+        "SELECT COUNT(DISTINCT email_id) FROM email_people WHERE person_id = ?"
+        " AND role_in_email IN ('sender', 'recipient', 'cc', 'bcc')",
+        (person_id,),
+    ).fetchone()[0]
+    return seen >= TRUSTED_MIN_EMAILS
+
+
 def person_by(conn: sqlite3.Connection, kind: str, value: str) -> int | None:
     """The person a hard identifier belongs to, if the row is still there."""
     row = conn.execute(
@@ -608,6 +650,38 @@ def queue(
         (a, b, rule, evidence, _now()),
     )
     return True
+
+
+def auto_merge(
+    conn: sqlite3.Connection, keep_id: int, other_id: int, rule: str, evidence: str | None = None
+) -> bool | None:
+    """Merge a name-only match by itself, the owner's rule of 2026-11-11 for a name that
+    belongs to exactly one person with an address (the caller decides that). True when it
+    merged, closing the pair's pending review if one was queued. None when the owner has
+    spoken on the pair already, by rejecting it or by undoing its merge: it is left alone,
+    neither merged nor queued again. False when nothing was merged (a row gone)."""
+    a, b = keep_id, other_id
+    if conn.execute(
+        "SELECT 1 FROM person_merges WHERE undone_at IS NOT NULL"
+        " AND ((kept_id = ? AND COALESCE(restored_id, merged_id) = ?)"
+        " OR (kept_id = ? AND COALESCE(restored_id, merged_id) = ?))",
+        (a, b, b, a),
+    ).fetchone():
+        return None
+    review = conn.execute(
+        "SELECT id, status FROM person_review WHERE (person_a = ? AND person_b = ?)"
+        " OR (person_a = ? AND person_b = ?)",
+        (a, b, b, a),
+    ).fetchone()
+    if review is not None and review[1] != "pending":
+        return None
+    merge_id = merge(conn, a, b, method=rule, evidence=evidence)
+    if review is not None:
+        conn.execute(
+            "UPDATE person_review SET status = ?, decided_at = ?, merge_id = ? WHERE id = ?",
+            ("merged" if merge_id is not None else "gone", _now(), merge_id, review[0]),
+        )
+    return merge_id is not None
 
 
 def pending(conn: sqlite3.Connection) -> list[dict]:

@@ -61,6 +61,33 @@ run_stage() {
   return 0
 }
 
+# Document inbox: the files the Mac changed in its National OneDrive tree since its last
+# push (scripts/wrappers/launchd/push-documents-to-vps.sh, every 6h). Stored as documents
+# with text extracted; a file whose bytes a mail attachment holds is skipped as its twin;
+# each file leaves the inbox once stored, skipped or superseded, and a failed one stays
+# for tomorrow. --no-summary: the Phase 2 stage below summarises them with the backlog.
+# --replace-revisions: a newer revision of a file forgets the document its older one became
+# (src/store/document_revisions.py, owner decision 2026-11-15).
+# First, so tonight's Phase 1 and Phase 2 stages see what it stored.
+DOC_INBOX="$HOME/.second-brain/doc-inbox/National"
+if [ -d "$DOC_INBOX" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - starting document inbox" >> "$LOG_FILE"
+  run_stage "document inbox" "$PYTHON" -m src.cli reverse-ingest --root "$DOC_INBOX" \
+    --remove-ingested --no-summary --replace-revisions
+fi
+
+# Teams meeting transcripts the Mac fetched and pushed since last night
+# (scripts/wrappers/launchd/push-meeting-transcripts-to-vps.sh, hourly), stored as text
+# documents (src/export/teams_transcripts.py); a record leaves the inbox once stored or held,
+# a failed one stays. Before Phase 2, which summarises them and takes their decisions and
+# action items with the rest of the backlog.
+MEETING_INBOX="$HOME/.second-brain/meeting-transcript-inbox"
+if [ -d "$MEETING_INBOX" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - starting meeting transcript inbox" >> "$LOG_FILE"
+  run_stage "meeting transcript inbox" "$PYTHON" -m src.cli meetings-ingest \
+    --inbox "$MEETING_INBOX" --remove-ingested
+fi
+
 # Bulk registration. outlook-cli downloads attachment binaries hourly but does
 # not record them, and the only writer that did was macOS-only, so the VPS
 # accumulated ~9k unregistered files after the 2026-06-30 cutover. The hourly

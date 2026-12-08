@@ -74,14 +74,43 @@ def _record(event: dict) -> None:
         pass
 
 
-def _compare(verb: str, ours: Any, theirs: Any) -> dict:
-    """What a shadow read found: ids only, never content."""
+def _graph(args: list[str], timeout_sec: int, mode: str) -> tuple[Any, list[str]]:
+    """The Graph CLI's answer, and the ids it left out because they vanished.
+
+    A message moved or deleted between the Graph listing and its read is no
+    disagreement between the backends, so it gets its own line, outcome `vanished`,
+    under backend `adapter` (the estate grader reads `shadow` lines only), and
+    `brain mail-backend-report` counts it apart."""
+    from src.export import graph_cli
+
+    result = graph_cli.translate(args, timeout_sec)
+    gone = graph_cli.take_vanished()
+    if gone:
+        _record(
+            {
+                "backend": "adapter",
+                "verb": args[0] if args else "",
+                "outcome": "vanished",
+                "mode": mode,
+                "count": len(gone),
+                "ids": gone[:50],
+            }
+        )
+    return result, gone
+
+
+def _compare(verb: str, ours: Any, theirs: Any, vanished: list[str] | None = None) -> dict:
+    """What a shadow read found: ids only, never content. Ids Exchange no longer had
+    when the Graph CLI read them are left out of the comparison and counted."""
     if verb == "list-mail":
-        a = {m["Id"] for m in ours or [] if isinstance(m, dict) and m.get("Id")}
+        gone = set(vanished or [])
+        a = {m["Id"] for m in ours or [] if isinstance(m, dict) and m.get("Id")} - gone
         b = {m["Id"] for m in theirs or [] if isinstance(m, dict) and m.get("Id")}
+        extra = {"vanished": len(gone)} if gone else {}
         if a == b:
-            return {"outcome": "match", "count": len(a)}
+            return {"outcome": "match", "count": len(a), **extra}
         return {
+            **extra,
             "outcome": "mismatch",
             "count": len(a),
             "only_outlook_cli": sorted(a - b)[:50],
@@ -94,6 +123,38 @@ def _compare(verb: str, ours: Any, theirs: Any) -> dict:
     if a_len != b_len:
         diff.append("Body")
     return {"outcome": "mismatch", "fields": diff} if diff else {"outcome": "match"}
+
+
+def _settle(verdict: dict, args: list[str], timeout_sec: int) -> dict:
+    """Re-read a disagreeing listing through outlook-cli and drop what moved meanwhile.
+
+    The Graph read runs seconds after the outlook-cli one, so a message that arrives,
+    is sent or is moved in between is on one side only although both backends are
+    right. Three such single-id mismatches in ~4,400 shadow reads (2026-11-10, 11-12,
+    11-17) each restarted the 14-day trust clock. An id only Graph listed that the
+    second outlook-cli read also lists arrived in the gap; an id only the first read
+    listed that the second no longer does left in the gap. What remains disagrees on
+    both sides of the race and is reported. A failed re-read settles nothing.
+    """
+    try:
+        again = _run_binary(args, timeout_sec)
+    except Exception:  # a shadow must never cost the real call
+        return verdict
+    now = {m["Id"] for m in again or [] if isinstance(m, dict) and m.get("Id")}
+    only_graph = [i for i in verdict["only_graph"] if i not in now]
+    only_oc = [i for i in verdict["only_outlook_cli"] if i in now]
+    settled = (
+        len(verdict["only_graph"])
+        + len(verdict["only_outlook_cli"])
+        - len(only_graph)
+        - len(only_oc)
+    )
+    if not settled:
+        return verdict
+    if not only_graph and not only_oc:
+        rest = {k: v for k, v in verdict.items() if k not in ("only_graph", "only_outlook_cli")}
+        return {**rest, "outcome": "match", "settled": settled}
+    return {**verdict, "only_graph": only_graph, "only_outlook_cli": only_oc, "settled": settled}
 
 
 def run_outlook_cli(args: list[str], timeout_sec: int = 60) -> Any:
@@ -121,8 +182,11 @@ def run_outlook_cli(args: list[str], timeout_sec: int = 60) -> Any:
         result = _run_binary(args, timeout_sec)
         if verb in _SHADOWED:
             try:
-                theirs = graph_cli.translate(args, timeout_sec)
-                _record({"backend": "shadow", "verb": verb, **_compare(verb, result, theirs)})
+                theirs, gone = _graph(args, timeout_sec, backend)
+                verdict = _compare(verb, result, theirs, gone)
+                if verb == "list-mail" and verdict["outcome"] == "mismatch":
+                    verdict = _settle(verdict, args, timeout_sec)
+                _record({"backend": "shadow", "verb": verb, **verdict})
             except graph_cli.GraphCliUnsupported:
                 pass
             except Exception as e:  # a shadow must never cost the real call
@@ -140,7 +204,7 @@ def run_outlook_cli(args: list[str], timeout_sec: int = 60) -> Any:
         return _auto(args, verb, timeout_sec)
 
     try:
-        return graph_cli.translate(args, timeout_sec)
+        return _graph(args, timeout_sec, backend)[0]
     except graph_cli.GraphCliUnsupported:
         return _run_binary(args, timeout_sec)
     except (graph_cli.GraphCliError, subprocess.TimeoutExpired) as e:
@@ -176,7 +240,7 @@ def _auto(args: list[str], verb: str, timeout_sec: int) -> Any:
     from src.export import graph_cli
 
     try:
-        result = graph_cli.translate(args, timeout_sec)
+        result = _graph(args, timeout_sec, "auto")[0]
     except graph_cli.GraphCliUnsupported:
         return _run_binary(args, timeout_sec)
     except Exception as e:  # a Graph failure must cost one fallback, never the call

@@ -5,6 +5,8 @@ tool allowlist cannot keep it out of Teams, WhatsApp or the owner's sessions, be
 `search` and `read` take every source; the scope can, whatever the prompt asks.
 """
 
+from datetime import UTC, datetime, timedelta
+
 import anyio
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -14,6 +16,10 @@ from tests import seeded_store
 from tests.mcp_listing import allow_an_event_loop, listed_tools
 
 ASK_DATA = "email,document,attachment,figures"
+# The day the quagga transcript and note are dated. Relative, like the seeded store's
+# own items: an absolute date let the seeded document (30 days back) drift into the
+# document window on 2026-12-01 and turned CI red on every PR.
+QUAGGA_DAY = (datetime.now(UTC) - timedelta(days=60)).strftime("%Y-%m-%d")
 
 
 @pytest.fixture
@@ -182,7 +188,7 @@ def _file_as_documents(path):
             "schema": teams_transcripts.RECORD_SCHEMA,
             "key": "drive-1:item-1",
             "title": "Quagga steering",
-            "started_at": "2026-11-10T09:00:00Z",
+            "started_at": f"{QUAGGA_DAY}T09:00:00Z",
             "text": "Alice: the quagga budget is agreed. " * 20,
         },
     )
@@ -199,7 +205,7 @@ def _file_as_documents(path):
         error=None,
         subject="[Session note] quagga.md",
         sender_name="Claude session",
-        date="2026-11-10T09:00:00Z",
+        date=f"{QUAGGA_DAY}T09:00:00Z",
     )
     conn.commit()
     conn.close()
@@ -226,7 +232,7 @@ def test_a_transcript_or_a_session_note_follows_the_scope_of_its_origin(store, m
     for arguments in (
         {"query": "quagga"},
         {"query": "quagga", "source": "attachment"},
-        {"query": "", "filter": {"since": "2026-11-01", "kinds": ["document"]}},
+        {"query": "", "filter": {"since": QUAGGA_DAY, "until": QUAGGA_DAY, "kinds": ["document"]}},
     ):
         out = _call("search", **arguments)
         assert out["result"] == []

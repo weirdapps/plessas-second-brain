@@ -343,6 +343,7 @@ class TestRsyncChoice:
         rsync, opts = self._choice({"/opt/homebrew/bin/rsync", "/usr/local/bin/rsync"}, tmp_path)
         assert rsync.endswith("opt_homebrew_bin_rsync")
         assert "--whole-file" not in opts
+        assert "--inplace" in opts
 
     def test_usr_local_rsync_is_next(self, tmp_path):
         rsync, opts = self._choice({"/usr/local/bin/rsync"}, tmp_path)

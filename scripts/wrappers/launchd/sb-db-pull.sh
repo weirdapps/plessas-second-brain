@@ -172,7 +172,12 @@ for candidate in /opt/homebrew/bin/rsync /usr/local/bin/rsync; do
   fi
 done
 RSYNC="${SB_PULL_RSYNC:-$RSYNC}"
-DB_RSYNC_OPTS=$RSYNC_OPTS
+# --inplace: without it rsync builds its result in a file of its own, so every hour
+# wrote the whole database again (8.8 GB, some 180 GB a day) to change a few pages.
+# In place it writes only the blocks that differ, into the clone seed_from made,
+# which shares the rest with the live file. The live file is never the destination,
+# and a copy cut short is removed on exit like any other.
+DB_RSYNC_OPTS="$RSYNC_OPTS --inplace"
 [ "$RSYNC" = /usr/bin/rsync ] && DB_RSYNC_OPTS="$RSYNC_OPTS --whole-file"
 
 # rsync builds its delta against the file already at the destination, and a new

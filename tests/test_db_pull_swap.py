@@ -68,9 +68,11 @@ cd "$FAKE_REMOTE" && HOME="$FAKE_REMOTE" exec bash -c "$*"
 RSYNC_STUB = r"""#!/bin/bash
 # rsync [option]... host:path dest: copy from the stand-in producer home, landing
 # each file as rsync does (a temporary name, then a rename), mode and mtime kept.
+# With --inplace it writes into the destination file itself, as rsync does.
 args=()
+inplace=0
 for a in "$@"; do
-  case "$a" in -*) ;; *) args+=("$a") ;; esac
+  case "$a" in --inplace) inplace=1 ;; -*) ;; *) args+=("$a") ;; esac
 done
 [ -n "${FAKE_SSH_DOWN:-}" ] && exit 255
 src="${args[0]#*:}"
@@ -85,6 +87,11 @@ if [ ${#matches[@]} -eq 0 ]; then
 fi
 for f in "${matches[@]}"; do
   if [ -d "$dest" ]; then out="${dest%/}/$(basename "$f")"; else out="$dest"; fi
+  if [ "$inplace" = 1 ]; then
+    printf '%s\n' "$out" >> "$FAKE_RSYNC_LOG.inplace"
+    cp -p "$f" "$out" || exit 11
+    continue
+  fi
   tmp="$(dirname "$out")/.$(basename "$out").partial"
   cp -p "$f" "$tmp" && mv -f "$tmp" "$out" || exit 11
 done
@@ -282,6 +289,14 @@ class TestVerifyThenSwap:
 
         assert not (world.replica / "brain.db-wal").exists()
         assert _subjects(world.replica / "brain.db") == expected
+
+    def test_only_the_new_name_is_ever_written_in_place(self, world, tmp_path):
+        """--inplace saves a full rewrite of the store every hour. It is safe only on
+        the clone: pointed at the live replica it would edit the file being read."""
+        assert world.run().returncode == 0, world.log()
+
+        written = (tmp_path / "rsync.log.inplace").read_text().splitlines()
+        assert [Path(w).name for w in written] == ["brain.db.new"]
 
 
 class TestUnchangedProducer:

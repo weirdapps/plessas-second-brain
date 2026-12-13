@@ -9,7 +9,7 @@ Live reference values, read from the VPS on 2026-08-11 with
 TimeoutStopUSec`:
 
     sb-attachments  1h     sb-curate-docs    30min    sb-outlook-sync  10min
-    sb-daily-sync   30min  sb-news-sync      30min    sb-teams-sync    10min
+    sb-daily-sync   1h     sb-news-sync      30min    sb-teams-sync    10min
     sb-noon-catchup 30min  sb-reverse-ingest 30min    sb-calendar-sync  5min
     sb-conversation-sync 5min          TimeoutStopUSec = 1min 30s on all ten
 
@@ -42,7 +42,7 @@ UNIT_TIMEOUT_AND_BUDGET = {
     "sb-backfill": (3600, 3390),
     "sb-calendar-sync": (900, 690),
     "sb-conversation-sync": (900, 690),
-    "sb-daily-sync": (1800, 1590),
+    "sb-daily-sync": (3600, 3390),
     "sb-news-sync": (1800, 1590),
     "sb-noon-catchup": (1800, 1590),
     "sb-outlook-sync": (1200, 990),
@@ -286,7 +286,7 @@ def test_the_wait_is_affordable_only_in_the_first_450_seconds_of_a_1800s_unit():
     the docstring sold it as the fencepost guard. A false claim about what a test protects
     is worse than no claim. The teeth are `budget == 1590` and the two literals below.
     """
-    budget = llm_deadline._llm_budget_seconds("sb-daily-sync", llm_deadline.MAX_CALL_SECONDS)
+    budget = llm_deadline._llm_budget_seconds("sb-noon-catchup", llm_deadline.MAX_CALL_SECONDS)
     assert budget == 1590
 
     # decide() grants the wait while `now + 1020 + 120 <= deadline`, i.e. while at least
@@ -306,7 +306,7 @@ def test_a_unit_that_cannot_fund_one_call_refuses_to_run():
     guard returns -10.0 and pytest.raises fails.
     """
     with pytest.raises(RuntimeError, match="cannot fund a single LLM call"):
-        llm_deadline._llm_budget_seconds("sb-daily-sync", 120.0, unit_timeout_seconds=200)
+        llm_deadline._llm_budget_seconds("sb-noon-catchup", 120.0, unit_timeout_seconds=200)
 
 
 def test_a_margin_of_exactly_zero_also_refuses():
@@ -316,7 +316,7 @@ def test_a_margin_of_exactly_zero_also_refuses():
     returns 0.0 for a 210s unit instead of raising.
     """
     with pytest.raises(RuntimeError):
-        llm_deadline._llm_budget_seconds("sb-daily-sync", 120.0, unit_timeout_seconds=210)
+        llm_deadline._llm_budget_seconds("sb-noon-catchup", 120.0, unit_timeout_seconds=210)
 
 
 def test_an_unknown_unit_gets_no_budget():
@@ -344,8 +344,8 @@ def test_the_unit_comes_from_the_cgroup(tmp_path):
     which is what an entrypoint with no way to identify itself is reduced to — fails
     this, and with it every deadline in production.
     """
-    path = _cgroup_file(tmp_path, CGROUP_V2.format(unit="sb-daily-sync"))
-    assert llm_deadline._detect_systemd_unit(path) == "sb-daily-sync"
+    path = _cgroup_file(tmp_path, CGROUP_V2.format(unit="sb-noon-catchup"))
+    assert llm_deadline._detect_systemd_unit(path) == "sb-noon-catchup"
 
 
 def test_two_units_running_identical_argv_are_told_apart(tmp_path):
@@ -573,7 +573,7 @@ def test_a_loaded_unit_reports_its_timeout(monkeypatch):
         "run",
         _fake_systemctl("LoadState=loaded\nTimeoutStartUSec=30min\n"),
     )
-    assert llm_deadline._query_systemd_unit("sb-daily-sync").timeout_seconds == 1800
+    assert llm_deadline._query_systemd_unit("sb-noon-catchup").timeout_seconds == 1800
 
 
 def test_a_missing_systemctl_degrades_silently(monkeypatch):
@@ -584,12 +584,12 @@ def test_a_missing_systemctl_degrades_silently(monkeypatch):
     raises instead of returning None.
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _no_systemctl)
-    assert llm_deadline._query_systemd_unit("sb-daily-sync") == llm_deadline._NO_UNIT_FACTS
+    assert llm_deadline._query_systemd_unit("sb-noon-catchup") == llm_deadline._NO_UNIT_FACTS
 
 
 def test_a_nonzero_exit_degrades_silently(monkeypatch):
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl("", returncode=1))
-    assert llm_deadline._query_systemd_unit("sb-daily-sync") == llm_deadline._NO_UNIT_FACTS
+    assert llm_deadline._query_systemd_unit("sb-noon-catchup") == llm_deadline._NO_UNIT_FACTS
 
 
 # ----------------------------------------------------------------------- installation
@@ -601,7 +601,7 @@ def test_installing_a_deadline_exports_the_computed_budget(monkeypatch):
     and both assertions fail.
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _no_systemctl)
-    deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+    deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0
     assert float(os.environ["PTS_LLM_DEADLINE"]) == 1_001_590.0
 
@@ -618,7 +618,7 @@ def test_an_inherited_deadline_wins_and_is_what_gets_returned(monkeypatch):
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _no_systemctl)
     os.environ["PTS_LLM_DEADLINE"] = "555.0"
-    returned = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+    returned = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert float(os.environ["PTS_LLM_DEADLINE"]) == 555.0
     assert returned == 555.0
 
@@ -657,7 +657,7 @@ def test_a_lowered_live_timeout_beats_a_stale_table(monkeypatch, caplog):
         _fake_systemctl("LoadState=loaded\nTimeoutStartUSec=10min\n"),
     )
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_000_390.0
     assert "600" in caplog.text and "1800" in caplog.text
 
@@ -688,7 +688,7 @@ def test_agreement_between_table_and_systemd_warns_about_nothing(monkeypatch, ca
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl(_started_at(1_000_000.0)))
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0
     assert caplog.text == ""
 
@@ -745,7 +745,7 @@ def test_the_start_time_comes_from_the_same_query_as_the_timeout(monkeypatch):
         )
 
     monkeypatch.setattr(llm_deadline.subprocess, "run", _run)
-    facts = llm_deadline._query_systemd_unit("sb-daily-sync")
+    facts = llm_deadline._query_systemd_unit("sb-noon-catchup")
 
     assert facts.timeout_seconds == 1800
     assert facts.start_time == 1_000_000.0
@@ -795,7 +795,7 @@ def test_a_late_starting_sibling_gets_only_the_time_the_unit_has_left(monkeypatc
     unit_start = 1_000_000.0
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl(_started_at(unit_start)))
 
-    deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=unit_start + 1500)
+    deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=unit_start + 1500)
 
     assert deadline == 1_001_590.0
     assert deadline - (unit_start + 1500) == 90.0
@@ -820,7 +820,7 @@ def test_an_unusable_start_time_falls_back_to_this_process(monkeypatch, caplog, 
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl(stdout))
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0, why
     assert "ExecMainStartTimestamp" in caplog.text
 
@@ -850,7 +850,7 @@ def test_a_query_that_fails_outright_still_falls_back_and_says_so(monkeypatch, c
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", run)
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0, why
     assert "ExecMainStartTimestamp" in caplog.text
 
@@ -864,7 +864,7 @@ def test_a_start_time_in_the_future_is_refused(monkeypatch, caplog):
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl(_started_at(1_000_600.0)))
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0
     assert "future" in caplog.text
 
@@ -883,7 +883,7 @@ def test_a_start_time_older_than_the_unit_itself_is_refused(monkeypatch, caplog)
     """
     monkeypatch.setattr(llm_deadline.subprocess, "run", _fake_systemctl(_started_at(998_000.0)))
     with caplog.at_level(logging.WARNING):
-        deadline = llm_deadline.install_llm_deadline("sb-daily-sync", now=1_000_000.0)
+        deadline = llm_deadline.install_llm_deadline("sb-noon-catchup", now=1_000_000.0)
     assert deadline == 1_001_590.0
     assert "cannot be this activation" in caplog.text
 

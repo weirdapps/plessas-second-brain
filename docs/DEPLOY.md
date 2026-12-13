@@ -660,6 +660,17 @@ The daily units (`sb-daily-sync`, `sb-noon-catchup`, `sb-attachments`,
 gate restarts a streak whose last failure is over 24 hours old, so for a unit that runs
 once a day an N of 2 would never page at all.
 
+**Time.** `sb-daily-sync` checks its backup snapshot page by page before it syncs, at the
+disk's random-read speed: 21 minutes for 8.8 GB on the reference producer. Give the unit an
+hour. `_UNIT_TIMEOUT_SECONDS` in `src/llm_deadline.py` holds the same number, and the
+smaller of the two wins:
+
+```ini
+# ~/.config/systemd/user/sb-daily-sync.service.d/timeout.conf
+[Service]
+TimeoutStartSec=3600
+```
+
 **Memory.** `sb-daily-sync` runs with no `MemoryMax` and every morning overlaps
 `sb-outlook-sync` (`MemoryMax=6G`): its backup reads the whole store from 07:05 while
 the hourly run starts at 07:10. Over 14 days to 2026-10-20 its peaks were 3.8 to 5.6 GB

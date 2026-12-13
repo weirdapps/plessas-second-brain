@@ -512,22 +512,34 @@ def _complete_and_parse(prompt: str | Request, budget: TokenBudget | None = None
     of being sent when it does not fit; once answered it is charged what the response reports.
     A Request is a call in shape v2 (src/extract/call_shape.py), and goes to
     _complete_and_parse_v2.
+
+    A reply whose JSON cannot be read is asked once more: a failed row is never selected
+    again, and the fault (an unescaped quote, a second object) is the sample's, not the
+    document's. A refusal is not asked again.
     """
-    if isinstance(prompt, Request):
-        return _complete_and_parse_v2(prompt, budget)
-
     from src.extract.claude_extract import complete
+    from src.extract.parser import UnreadableReply
 
-    held = budget.reserve(len(prompt)) if budget is not None else 0
-    try:
-        response = complete(**call_kwargs(prompt))
-    except BaseException:
-        if budget is not None:
-            budget.release(held)
-        raise
-    if budget is not None:
-        budget.settle(held, getattr(response, "usage", None))
-    return parse_reply(prompt, response)
+    for last in (False, True):
+        try:
+            if isinstance(prompt, Request):
+                return _complete_and_parse_v2(prompt, budget)
+            # Called from here, not from a helper: the spend log names a call by its caller.
+            held = budget.reserve(len(prompt)) if budget is not None else 0
+            try:
+                response = complete(**call_kwargs(prompt))
+            except BaseException:
+                if budget is not None:
+                    budget.release(held)
+                raise
+            if budget is not None:
+                budget.settle(held, getattr(response, "usage", None))
+            return parse_reply(prompt, response)
+        except UnreadableReply as e:
+            if last:
+                raise
+            logger.warning("Unreadable reply, asking once more: %s", e)
+    raise AssertionError("unreachable")
 
 
 def _complete_and_parse_v2(request: Request, budget: TokenBudget | None = None) -> dict:

@@ -177,6 +177,10 @@ def _salvage_truncated_json(raw: str) -> str | None:
     return s + "".join(reversed(stack))
 
 
+class UnreadableReply(ValueError):
+    """The reply holds no JSON that parses, strictly or repaired."""
+
+
 def _json_object(raw_response: str) -> dict:
     """The JSON object in a reply: parsed strictly, else repaired, else salvaged from a
     reply cut short. Raises ValueError when no object can be had."""
@@ -206,9 +210,9 @@ def _json_object(raw_response: str) -> dict:
                     data = json.loads(salvaged)
                     logger.warning("Recovered truncated JSON via salvage (%d chars)", len(cleaned))
                 except json.JSONDecodeError:
-                    raise ValueError(f"Failed to parse JSON: {e}") from e
+                    raise UnreadableReply(f"Failed to parse JSON: {e}") from e
             else:
-                raise ValueError(f"Failed to parse JSON: {e}") from e
+                raise UnreadableReply(f"Failed to parse JSON: {e}") from e
 
     # Ensure it's a dict
     if not isinstance(data, dict):

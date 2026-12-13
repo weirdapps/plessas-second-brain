@@ -58,7 +58,7 @@ if [ -n "${HC_PING_URL:-}" ]; then
     | awk '/^DATA SOURCES/{b=1;next} /^SCHEDULED JOBS/{b=0} b')"
   if [ -z "$_fresh_block" ]; then
     echo "$(ts) sb-brain-freshness: no DATA SOURCES block in report, no ping sent" >> "$LOG"
-  elif printf '%s\n' "$_fresh_block" | grep -qE '(^|[[:space:]])(STALE|FAIL)([[:space:]]|$)'; then
+  elif grep -qE '(^|[[:space:]])(STALE|FAIL)([[:space:]]|$)' <<<"$_fresh_block"; then
     echo "$(ts) sb-brain-freshness: STALE/FAIL present, sending fail ping" >> "$LOG"
     curl -fsS -m 10 --retry 2 -o /dev/null -K - \
       <<<"url = \"${HC_PING_URL}/sb-brain-freshness/fail\"" 2>/dev/null || true

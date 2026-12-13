@@ -81,12 +81,16 @@ from src.llm_policy import MAX_ATTEMPTS, ROW_CAPS, backoff
 # sb-pages added 2026-11-04 (issue 169; TimeoutStartSec=1800 in docs/DEPLOY.md section 6,
 # not installed yet): the compiled pages' synthesis, the same shape as sb-topic-pages,
 # starting no page after 1500 s.
+#
+# sb-daily-sync raised from 1800 on 2026-12-13, with its timeout.conf drop-in. Its backup
+# runs first in the same unit, and checking the snapshot of an 8.8 GB store took 21 of the
+# 30 minutes: six runs since 2026-11-30 were killed with the mail still to load.
 _UNIT_TIMEOUT_SECONDS: dict[str, int] = {
     "sb-attachments": 3600,
     "sb-backfill": 3600,
     "sb-calendar-sync": 900,
     "sb-conversation-sync": 900,
-    "sb-daily-sync": 1800,
+    "sb-daily-sync": 3600,
     "sb-news-sync": 1800,
     "sb-noon-catchup": 1800,
     "sb-outlook-sync": 1200,

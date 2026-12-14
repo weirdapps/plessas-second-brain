@@ -18,6 +18,7 @@ from src.export.graph_cli import (
     GraphCliUnsupported,
     translate,
 )
+from tests.patching import unset_env
 
 
 def _proc(payload, returncode=0, stderr=""):
@@ -97,8 +98,21 @@ def _serve(rows, message=None):
     return fake
 
 
+@pytest.mark.parametrize("value", [None, "", "0"])
 @patch("src.export.graph_cli._spawn")
-def test_get_mail_body_none_embeds_the_attachment_list_and_no_body(mock_run):
+def test_get_mail_body_none_is_refused_unless_switched_on(mock_run, monkeypatch, value):
+    # No shadow has compared this read, so outlook-cli keeps answering it by default.
+    unset_env(monkeypatch, "SB_GRAPH_ATTACH_LIST")
+    if value is not None:
+        monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", value)
+    with pytest.raises(GraphCliUnsupported):
+        translate(["get-mail", "AAMk1", "--body", "none"])
+    mock_run.assert_not_called()
+
+
+@patch("src.export.graph_cli._spawn")
+def test_get_mail_body_none_embeds_the_attachment_list_and_no_body(mock_run, monkeypatch):
+    monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", "1")
     mock_run.side_effect = _serve([_row("a.png", 12, "yes", cid="c1"), _row("b.bin")])
     msg = translate(["get-mail", "AAMk1", "--body", "none"])
     assert msg["Id"] == "AAMk1" and "Body" not in msg
@@ -117,7 +131,8 @@ def test_get_mail_body_none_embeds_the_attachment_list_and_no_body(mock_run):
 
 
 @patch("src.export.graph_cli._spawn")
-def test_get_mail_body_none_is_refused_when_a_row_may_not_be_a_file(mock_run):
+def test_get_mail_body_none_is_refused_when_a_row_may_not_be_a_file(mock_run, monkeypatch):
+    monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", "1")
     # The listing names no attachment type. An embedded message comes with no content
     # type, and so may a cloud link: guessing would lose the link.
     mock_run.side_effect = _serve([_row("a.png"), _row("item", content_type=None)])

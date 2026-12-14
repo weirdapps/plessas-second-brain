@@ -269,7 +269,7 @@ def _auto(args: list[str], verb: str, timeout_sec: int) -> tuple[Any, str | None
 
     Every call the Graph CLI was asked to serve leaves one line, `ok` or `fallback`, so
     `brain mail-backend-report` can give the fallback rate. A call it cannot serve by
-    design (GraphCliUnsupported: calendar verbs, --body text) goes to outlook-cli
+    design (GraphCliUnsupported: calendar verbs, --body none) goes to outlook-cli
     unrecorded, since it is no failure and a line each would bury the real ones."""
     from src.export import graph_cli
 

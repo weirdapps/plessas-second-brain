@@ -158,9 +158,14 @@ proves nothing. The kinds of difference are `missing_on_graph`,
 difference is known: when attachments of a message share a name, outlook-cli numbers the copies
 from `(1)` and the Graph CLI (2.8.1) from `(2)`. To turn it off, delete the drop-in and reload.
 
-What the Graph CLI (2.8.1) still cannot give: its attachment listing has no attachment type and
-no link for a cloud attachment. `get-mail --body none` for a message holding an embedded message
-or a cloud link therefore still goes to outlook-cli.
+### Attachment lists (`SB_GRAPH_ATTACH_LIST`)
+
+Values `1` and `0`, default `0`: `get-mail --body none`, the list of a message's attachments,
+goes to outlook-cli whatever `SB_MAIL_BACKEND` says. Leave it off until the two lists have been
+compared: the download shadow does not compare them. With `1` the Graph CLI answers, and labels
+every attachment a file, because its listing (2.8.1) has no attachment type and no link for a
+cloud attachment. A message with a row that has no content type still goes to outlook-cli. That
+was seen for embedded messages; what a cloud link looks like there is unknown.
 
 ## Calendar shadow (`SB_CAL_BACKEND`)
 

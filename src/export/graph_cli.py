@@ -23,9 +23,9 @@ GraphCliUnsupported, and the dispatcher sends that call to outlook-cli instead:
 
   - calendar verbs: calendar_graph.py reads them, for the SB_CAL_BACKEND shadow only;
   - get-mail --body text;
-  - get-mail --body none, outlook-cli's way to list a message's attachments, when a row
-    has no content type: the listing (2.8.1) does not say what an attachment is, and an
-    embedded message or a cloud link cannot be told from each other, nor a link's URL read;
+  - get-mail --body none, outlook-cli's way to list a message's attachments, unless
+    SB_GRAPH_ATTACH_LIST=1: no shadow has compared it. With the switch, still refused when
+    a row has no content type: the listing (2.8.1) does not say what an attachment is;
   - a listing whose fields go beyond the native ones and which is larger than
     SB_GRAPH_ENRICH_MAX (default 2000): each such message costs one read.
 """
@@ -264,7 +264,7 @@ def _attachment_list(message_id: str, timeout_sec: int) -> list[dict]:
 
 def _get_mail(pos: list[str], flags: dict, timeout_sec: int) -> dict:
     body = flags.get("body", "html")
-    if body == "none":
+    if body == "none" and os.environ.get("SB_GRAPH_ATTACH_LIST") == "1":
         attachments = _attachment_list(pos[0], timeout_sec)
         msg = {k: v for k, v in _read(pos[0], timeout_sec).items() if k != "Body"}
         return {**msg, "Attachments": attachments}

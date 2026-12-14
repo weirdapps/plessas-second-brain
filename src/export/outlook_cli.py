@@ -46,6 +46,25 @@ class OutlookCliAuthRequired(OutlookCliError):
         super().__init__(exit_code=4, stderr=stderr, retryable=False)
 
 
+def not_found(e: OutlookCliError) -> bool:
+    """Whether the mailbox holds no message under the id: HTTP 404, which outlook-cli reports as
+    exit 5 with the status in the JSON error it writes to stderr, and the Graph CLI as exit 1,
+    its exit for every failure, with Exchange's text."""
+    from src.export.graph_cli import says_gone
+
+    if e.exit_code == 1:
+        return says_gone(e.stderr or "")
+    if e.exit_code != 5:
+        return False
+    try:
+        error = json.loads(e.stderr)["error"]
+        if error.get("httpStatus") == 404 or error.get("code") == "UPSTREAM_HTTP_404":
+            return True
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return "ErrorItemNotFound" in (e.stderr or "")
+
+
 _RETRYABLE_EXIT_CODES = {5}  # upstream API errors
 
 
@@ -58,7 +77,7 @@ def _backend() -> str:
     return name if name in _BACKENDS else "outlook-cli"
 
 
-def _record(event: dict) -> None:
+def _record(event: dict, log: str = "mail_backend_events.jsonl") -> None:
     """One line per fallback or shadow comparison, for the health checks. Never raises."""
     try:
         from datetime import UTC, datetime
@@ -66,7 +85,7 @@ def _record(event: dict) -> None:
         from src import config
 
         event = {"at": datetime.now(UTC).isoformat(timespec="seconds"), **event}
-        path = config.DATA_ROOT / "mail_backend_events.jsonl"
+        path = config.DATA_ROOT / log
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event) + "\n")
@@ -168,12 +187,27 @@ def run_outlook_cli(args: list[str], timeout_sec: int = 60) -> Any:
     shadow: outlook-cli answers; reads are repeated through the Graph CLI and the
             comparison recorded. Downloads are never repeated.
 
+    SB_ATTACH_SHADOW=1, under any backend, repeats a download on the one that did not
+    serve it, into a temporary directory, and compares the files (attachment_shadow.py).
+
     Either way the result is outlook-cli's JSON shape, and message ids are the same
     on both, so switching backends mid-run never duplicates a row.
     """
+    result, served_by = _answer(args, timeout_sec)
+    if args[:1] == ["download-attachments"] and served_by:
+        from src.export import attachment_shadow, graph_cli
+
+        other = _run_binary if served_by == "graph" else graph_cli.translate
+        attachment_shadow.after_download(args, result, served_by, other, timeout_sec)
+    return result
+
+
+def _answer(args: list[str], timeout_sec: int) -> tuple[Any, str | None]:
+    """The result, and the backend that served it: None for outlook-cli standing in for a
+    Graph CLI that failed or cannot serve the call, where there is nothing to compare."""
     backend = _backend()
     if backend == "outlook-cli":
-        return _run_binary(args, timeout_sec)
+        return _run_binary(args, timeout_sec), "outlook-cli"
 
     from src.export import graph_cli
 
@@ -198,15 +232,15 @@ def run_outlook_cli(args: list[str], timeout_sec: int = 60) -> Any:
                         "error": str(e)[:300],
                     }
                 )
-        return result
+        return result, "outlook-cli"
 
     if backend == "auto":
         return _auto(args, verb, timeout_sec)
 
     try:
-        return _graph(args, timeout_sec, backend)[0]
+        return _graph(args, timeout_sec, backend)[0], "graph"
     except graph_cli.GraphCliUnsupported:
-        return _run_binary(args, timeout_sec)
+        return _run_binary(args, timeout_sec), None
     except (graph_cli.GraphCliError, subprocess.TimeoutExpired) as e:
         if isinstance(e, graph_cli.GraphCliAuthRequired):
             raise OutlookCliAuthRequired(f"graph cli needs a new sign-in: {e.stderr}") from e
@@ -230,19 +264,19 @@ def _fallback_reason(e: Exception) -> str:
     return "unexpected"
 
 
-def _auto(args: list[str], verb: str, timeout_sec: int) -> Any:
+def _auto(args: list[str], verb: str, timeout_sec: int) -> tuple[Any, str | None]:
     """The Graph CLI first; outlook-cli for this call whenever it fails, for any reason.
 
     Every call the Graph CLI was asked to serve leaves one line, `ok` or `fallback`, so
     `brain mail-backend-report` can give the fallback rate. A call it cannot serve by
-    design (GraphCliUnsupported: calendar verbs, --body none) goes to outlook-cli
+    design (GraphCliUnsupported: calendar verbs, --body text) goes to outlook-cli
     unrecorded, since it is no failure and a line each would bury the real ones."""
     from src.export import graph_cli
 
     try:
         result = _graph(args, timeout_sec, "auto")[0]
     except graph_cli.GraphCliUnsupported:
-        return _run_binary(args, timeout_sec)
+        return _run_binary(args, timeout_sec), None
     except Exception as e:  # a Graph failure must cost one fallback, never the call
         event: dict[str, Any] = {
             "backend": "auto",
@@ -254,9 +288,9 @@ def _auto(args: list[str], verb: str, timeout_sec: int) -> Any:
         if isinstance(e, graph_cli.GraphCliError):
             event["exit_code"] = e.exit_code
         _record(event)
-        return _run_binary(args, timeout_sec)
+        return _run_binary(args, timeout_sec), None
     _record({"backend": "auto", "verb": verb, "outcome": "ok"})
-    return result
+    return result, "graph"
 
 
 def _run_binary(args: list[str], timeout_sec: int = 60) -> Any:

@@ -95,6 +95,7 @@ from src.export.mail_reconcile import (
     normalize_subject,
 )
 from src.export.outlook_cli import OutlookCliAuthRequired, OutlookCliError, run_outlook_cli
+from src.export.outlook_cli import not_found as _not_found
 from src.store.file_hashes import locate_file, sha256_of_file
 from src.store.file_sweep import OCR_GARBLED_SQL, REFETCH_KEY, SWEEP_INDEX
 from src.store.schema import get_connection
@@ -375,20 +376,6 @@ def plan(conn: sqlite3.Connection, root: Path, stats: dict) -> tuple[list[Messag
             continue
         messages.append(message)
     return messages, no_id
-
-
-def _not_found(e: OutlookCliError) -> bool:
-    """Whether the mailbox holds no message under the id: HTTP 404, which outlook-cli reports as
-    exit 5 with the status in the JSON error it writes to stderr."""
-    if e.exit_code != 5:
-        return False
-    try:
-        error = json.loads(e.stderr)["error"]
-        if error.get("httpStatus") == 404 or error.get("code") == "UPSTREAM_HTTP_404":
-            return True
-    except (ValueError, TypeError, KeyError, AttributeError):
-        pass
-    return "ErrorItemNotFound" in (e.stderr or "")
 
 
 def _copy_into_place(source: Path, dest: Path) -> None:

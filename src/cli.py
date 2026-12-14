@@ -236,6 +236,25 @@ def cmd_mail_backend_report(args) -> int:
     return 0
 
 
+def cmd_attachment_backend_report(args) -> int:
+    """What the download shadow found, from data/attachment_backend_events.jsonl. Reads
+    the file only."""
+    import json
+    from datetime import UTC, datetime
+
+    from src import config
+    from src.export.attachment_backend_report import render, summarise
+    from src.export.attachment_shadow import EVENTS
+
+    since = None
+    if args.since:
+        since = datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+        since = since if since.tzinfo else since.replace(tzinfo=UTC)
+    summary = summarise(args.path or config.DATA_ROOT / EVENTS, since)
+    print(json.dumps(summary, indent=2) if args.json else render(summary))
+    return 0
+
+
 def cmd_mail_reconcile(args):
     """List the Outlook messages the store lacks; on the producer, stage them again.
 
@@ -2032,6 +2051,7 @@ def cmd_stats(args):
 READ_ONLY_COMMANDS = frozenset(
     {
         "mail-backend-report",
+        "attachment-backend-report",
         # The MCP tools read through the read-only connection; sharepoint_index's
         # refetch, the one that writes, refuses on a replica itself, as on the server.
         "tool",
@@ -2417,6 +2437,20 @@ def main():
     )
     parser_mbr.add_argument("--json", action="store_true", help="The summary as JSON")
     parser_mbr.set_defaults(func=cmd_mail_backend_report)
+
+    parser_abr = subparsers.add_parser(
+        "attachment-backend-report",
+        help="Count the download shadow's comparisons of the two mail backends (reads only)",
+    )
+    parser_abr.add_argument("--since", default=None, help="Only events from this ISO time")
+    parser_abr.add_argument(
+        "--path",
+        type=Path,
+        default=None,
+        help="Events file (default: <data>/attachment_backend_events.jsonl)",
+    )
+    parser_abr.add_argument("--json", action="store_true", help="The summary as JSON")
+    parser_abr.set_defaults(func=cmd_attachment_backend_report)
 
     parser_stubs = subparsers.add_parser(
         "retry-stubs",

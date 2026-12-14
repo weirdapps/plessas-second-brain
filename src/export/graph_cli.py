@@ -9,9 +9,10 @@ command shape:
         -> {"data": [{"id", "date", "subject", "from", "read", "attachments", ...}],
             "nextSkip": N | null}
     mail read <id> --full --json              -> {"data": <Graph message, camelCase>}
-    mail attachments list <id> --json         -> {"data": [{"name", "inline", "contentId"}]}
+    mail attachments list <id> --json
+        -> {"data": [{"id", "name", "contentType", "size", "inline", "contentId"}]}
     mail attachments download <id> --out D [--force] --json
-                                              -> {"data": {"saved": [{"name", "path"}]}}
+        -> {"data": {"saved": [{"name", "path", "size"}], "skipped": [{"name", "reason"}]}}
     status --json                             -> exit 0 when signed in
     exit 2 means sign in again; exit 1 is every other failure.
 
@@ -22,8 +23,10 @@ GraphCliUnsupported, and the dispatcher sends that call to outlook-cli instead:
 
   - calendar verbs: the Graph CLI's event read leaves out IsCancelled, SeriesMasterId,
     Type and IsAllDay, which the calendar sync stores;
-  - get-mail --body none: outlook-cli answers it with the attachment list embedded,
-    and the Graph read has none, so an empty list would read as "no attachments";
+  - get-mail --body text;
+  - get-mail --body none, outlook-cli's way to list a message's attachments, when a row
+    has no content type: the listing (2.8.1) does not say what an attachment is, and an
+    embedded message or a cloud link cannot be told from each other, nor a link's URL read;
   - a listing whose fields go beyond the native ones and which is larger than
     SB_GRAPH_ENRICH_MAX (default 2000): each such message costs one read.
 """
@@ -210,8 +213,12 @@ def _read(message_id: str, timeout_sec: int) -> dict:
 _GONE_MARKERS = ("not found in the store", "ErrorItemNotFound", "itemNotFound")
 
 
+def says_gone(stderr: str) -> bool:
+    return any(m in stderr for m in _GONE_MARKERS)
+
+
 def _gone(e: GraphCliError) -> bool:
-    return type(e) is GraphCliError and any(m in e.stderr for m in _GONE_MARKERS)
+    return type(e) is GraphCliError and says_gone(e.stderr)
 
 
 def _enrich(rows: list[dict], fields: list[str], timeout_sec: int) -> list[dict]:
@@ -233,8 +240,35 @@ def _enrich(rows: list[dict], fields: list[str], timeout_sec: int) -> list[dict]
     return out
 
 
+def _is_inline(row: dict) -> bool:
+    return row.get("inline") in ("yes", True)
+
+
+def _attachment_list(message_id: str, timeout_sec: int) -> list[dict]:
+    """The message's attachments as outlook-cli's get-mail embeds them, all of them files."""
+    rows = _run(["mail", "attachments", "list", message_id], timeout_sec) or []
+    if any(not r.get("contentType") for r in rows):
+        raise GraphCliUnsupported("an attachment whose type the listing does not give")
+    return [
+        {
+            "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+            "Id": r.get("id"),
+            "Name": r.get("name"),
+            "ContentType": r.get("contentType"),
+            "Size": r.get("size"),
+            "IsInline": _is_inline(r),
+            "ContentId": r.get("contentId") or None,
+        }
+        for r in rows
+    ]
+
+
 def _get_mail(pos: list[str], flags: dict, timeout_sec: int) -> dict:
     body = flags.get("body", "html")
+    if body == "none":
+        attachments = _attachment_list(pos[0], timeout_sec)
+        msg = {k: v for k, v in _read(pos[0], timeout_sec).items() if k != "Body"}
+        return {**msg, "Attachments": attachments}
     if body != "html":
         raise GraphCliUnsupported(f"get-mail --body {body}")
     return dict(_read(pos[0], timeout_sec))
@@ -282,23 +316,48 @@ def _list_mail(flags: dict, timeout_sec: int) -> list[dict]:
     return _enrich(rows, fields, timeout_sec)
 
 
+def _inline_saves(listed: list[dict], saved: list[dict]) -> set[int]:
+    """Positions in `saved` of the inline attachments.
+
+    A saved row that says so, or carries an id the listing has, is taken at its word. In
+    2.8.1 it has neither, only the attachment's own name and size, so it is found in the
+    listing by those. Where an inline and a real attachment share both, the order decides,
+    the same in the two answers; when a copy is missing the order says nothing and the file
+    is kept."""
+    by_id = {a["id"]: _is_inline(a) for a in listed if a.get("id")}
+    known = {i: _is_inline(s) for i, s in enumerate(saved) if s.get("inline") is not None}
+    known |= {i: by_id[s["id"]] for i, s in enumerate(saved) if s.get("id") in by_id}
+    if len(known) == len(saved):
+        return {i for i, inline in known.items() if inline}
+    out: set[int] = set()
+    for key in {(s.get("name"), s.get("size")) for s in saved}:
+        at = [i for i, s in enumerate(saved) if (s.get("name"), s.get("size")) == key]
+        rows = [a for a in listed if (a.get("name"), a.get("size")) == key]
+        rows = rows or [a for a in listed if a.get("name") == key[0]]
+        flags = [_is_inline(a) for a in rows]
+        if flags and all(flags):
+            out.update(at)
+        elif len(flags) == len(at):
+            out.update(i for i, inline in zip(at, flags, strict=True) if inline)
+    return out
+
+
 def _download(pos: list[str], flags: dict, timeout_sec: int) -> dict:
     msg_id = pos[0]
     out_dir = str(flags.get("out") or ".")
-    inline: set[str] = set()
+    listed: list[dict] = []
     if not flags.get("include-inline"):
         listed = _run(["mail", "attachments", "list", msg_id], timeout_sec) or []
-        inline = {a.get("name") for a in listed if a.get("inline") == "yes"}
-        regular = {a.get("name") for a in listed if a.get("inline") != "yes"}
-        inline -= regular  # a name shared with a real attachment is kept
     args = ["mail", "attachments", "download", msg_id, "--out", out_dir]
     if flags.get("overwrite"):
         args.append("--force")
     res = _run(args, timeout_sec) or {}
     saved, skipped = [], []
-    for s in res.get("saved", []) if isinstance(res, dict) else []:
+    rows = res.get("saved", []) if isinstance(res, dict) else []
+    inline = _inline_saves(listed, rows)
+    for i, s in enumerate(rows):
         path = Path(s.get("path") or Path(out_dir) / s.get("name", ""))
-        if s.get("name") in inline:
+        if i in inline:
             path.unlink(missing_ok=True)
             skipped.append({"name": s.get("name"), "reason": "inline"})
             continue

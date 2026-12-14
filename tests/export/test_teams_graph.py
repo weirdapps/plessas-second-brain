@@ -1,9 +1,10 @@
 """teams_graph answers teams-cli's read verbs from the Graph CLI, in teams-cli's shape.
 
-The shapes are those both CLIs gave on 2026-12-14 (Graph CLI 2.8.1); every id, name and
+The shapes are those both CLIs gave on 2026-12-14 (Graph CLI 2.12.0); every id, name and
 text here is invented.
 """
 
+import json
 import subprocess
 from datetime import UTC
 from unittest.mock import MagicMock, patch
@@ -29,6 +30,9 @@ def _row(**over):
         "type": "message",
         "body": "<p>hello</p>",
         "edited": "",
+        "deletedDateTime": "",
+        "lastModifiedDateTime": "2026-12-01T09:00:00.12Z",
+        "files": [],
         "attachments": "",
         "images": 0,
         "importance": "normal",
@@ -94,6 +98,67 @@ def test_an_emoji_keeps_its_character():
     assert msg["content"] == '<p>ok <img alt="🙂"></p>'
 
 
+def test_a_custom_emoji_keeps_its_name():
+    msg = _chat_message(
+        body='<p>ok <customemoji id="x1" alt="party" source="https://x.invalid"></customemoji></p>'
+    )
+    assert msg["content"] == '<p>ok <img alt="party"></p>'
+
+
+def test_a_quoted_reply_takes_the_chat_services_shape():
+    msg = _chat_message(
+        body="<blockquote><div>[quote from Beta, Bo]</div><div>earlier\nwords</div></blockquote>\n"
+        "<p>agreed</p>"
+    )
+    assert msg["content"] == (
+        "<blockquote><strong>Beta, Bo</strong><p>earlier\nwords</p></blockquote>\n<p>agreed</p>"
+    )
+
+
+@pytest.mark.parametrize("marker", ["[forwarded, 2026-11-30 08:15]", "[forwarded]"])
+def test_a_forwarded_message_is_its_text_without_the_graph_clis_line(marker):
+    msg = _chat_message(
+        body=f"<blockquote><div>{marker}</div><div><p>passed on</p></div></blockquote><p>see</p>"
+    )
+    assert msg["content"] == "<blockquote><div><p>passed on</p></div></blockquote><p>see</p>"
+
+
+def test_an_image_in_a_forwarded_message_is_an_image():
+    head = "<blockquote><div>[forwarded, 2026-11-30 08:15]</div>"
+    msg = _chat_message(body=f"{head}<div><p>[image]</p></div></blockquote><p>[image]</p>")
+    assert msg["content"] == (
+        '<blockquote><div><p><img alt="image"></p></div></blockquote><p>[image]</p>'
+    )
+
+
+def test_an_emojis_skin_tone_is_given_once():
+    msg = _chat_message(body='<p><emoji alt="\U0001f44d\U0001f3fb\U0001f3fb"></emoji></p>')
+    assert msg["content"] == '<p><img alt="\U0001f44d\U0001f3fb"></p>'
+
+
+def test_a_line_someone_typed_is_not_taken_for_the_graph_clis():
+    typed = "<p>[forwarded, 2026-11-30 08:15]</p><blockquote>[quote from Beta, Bo]</blockquote>"
+    assert _chat_message(body=typed)["content"] == typed
+
+
+def test_a_file_keeps_its_name_and_address_and_leaves_nothing_in_the_text():
+    msg = _chat_message(
+        body='here<attachment id="aaaa-1"></attachment>',
+        files=[{"name": "plan.xlsx", "contentUrl": "https://files.invalid/plan.xlsx"}],
+    )
+    assert json.loads(msg["properties"]["files"]) == [
+        {"title": "plan.xlsx", "objectUrl": "https://files.invalid/plan.xlsx"}
+    ]
+    assert msg["content"] == "here"
+
+
+def test_the_last_change_is_the_version():
+    assert _chat_message(lastModifiedDateTime="2026-12-01T09:00:00.05Z")["version"] == (
+        "1796115600050"
+    )
+    assert _chat_message(lastModifiedDateTime="")["version"] is None
+
+
 def test_a_code_block_stays_a_block_of_its_own():
     msg = _chat_message(body='see<codeblock class="3">x = 1</codeblock>')
     assert msg["content"] == "see<pre>x = 1</pre>"
@@ -117,9 +182,11 @@ def test_an_event_takes_the_services_system_type(event, message_type):
 def test_an_edit_and_a_delete_are_marked_in_properties():
     edited = _chat_message(edited="2026-12-01 09:05")
     assert edited["properties"] == {"edittime": "1796115900000"}
-    deleted = _chat_message(type="deleted", body="")
-    assert deleted["properties"]["deletetime"]
+    deleted = _chat_message(type="deleted", body="", deletedDateTime="2026-12-01T09:07:00.5Z")
+    assert deleted["properties"] == {"deletetime": "1796116020500"}
     assert deleted["content"] == ""
+    # With no time it is deleted all the same.
+    assert _chat_message(type="deleted", body="")["properties"]["deletetime"] == "1796115600120"
 
 
 def test_a_chat_read_asks_for_html_and_says_when_more_follows():

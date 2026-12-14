@@ -226,13 +226,15 @@ channels (`SB_TEAMS_SHADOW_UNITS`). Each run reads the Graph CLI's own
 ```
 
 The gate to the next stage is 14 days without a mismatch. The report lists apart, as
-known differences, what the Graph CLI cannot give, such as the quote inside a quoted
-answer, the text of a forwarded message or the content of a call record; the next stage needs a decision on each. The
-events file, `data/teams_backend_events.jsonl`, holds ids, counts, field names and
-hashes, no text and no name.
+known differences, what the Graph CLI cannot give, such as the content of a call record;
+the next stage needs a decision on each. Quoted and forwarded text, the names and addresses of
+files, and the times of edits (to the minute) and deletes are compared, which needs Graph CLI
+2.12.0: an older one shows them as mismatches. The events file,
+`data/teams_backend_events.jsonl`, holds ids, counts, field names and hashes, no text and no
+name.
 
-Not compared: `raw_json` (its shape differs by design, and with it the links of files sent
-in a message), reactions, MRI resolution and the directory lookup.
+Not compared: `raw_json` (its shape differs by design), reactions, MRI resolution and the
+directory lookup.
 
 ## Verifying a change
 

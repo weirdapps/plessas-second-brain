@@ -121,6 +121,11 @@ read files on disk. Each unit with `Restart=on-failure` lists 69 in
 sentinel. A skip that is not missing work stays 0: another run holding the lock, an
 opt-out, a pilot that is off. `docs/DEPLOY.md` section 6 has the drop-ins.
 
+`needs_reauth` means outlook-cli is signed out. It does not stop `sb-outlook-sync.sh`
+when that run reads mail through the Graph CLI (`SB_MAIL_BACKEND=auto` or `graph`) and
+the Graph CLI answers `status`: the run goes on without its outlook-cli fallback and
+says so in its log. The jobs that still read through outlook-cli keep the skip.
+
 ## Verifying a change
 
 CI parses every script with the interpreter named in its shebang, and fails on a

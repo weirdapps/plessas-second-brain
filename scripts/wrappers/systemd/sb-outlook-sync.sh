@@ -44,12 +44,36 @@ notify() {
     terminal-notifier -title "$1" -message " " -sound Basso 2>/dev/null || true
 }
 
+# Whether this run reads mail through the Graph CLI, so the outlook-cli sentinel does
+# not stop it. Under SB_MAIL_BACKEND=auto or graph the Graph CLI answers every call
+# the passes below make (src/export/outlook_cli.py) and outlook-cli is at most the
+# per-call fallback; shadow and outlook-cli read through outlook-cli. The CLI must
+# also be signed in: `status` exits 0 then, and 2 when it wants a login.
+graph_reads_mail() {
+  local backend cli="${GRAPH_CLI_PATH:-}"
+  backend=$(printf '%s' "${SB_MAIL_BACKEND:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+  case "$backend" in auto|graph) ;; *) return 1 ;; esac
+  [ -n "$cli" ] && [ -x "$cli" ] || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 60 "$cli" status --json >/dev/null 2>&1
+  else
+    "$cli" status --json >/dev/null 2>&1
+  fi
+}
+
 # Self-heal: ensure auth is valid. auth-watch handles silent renewal when
 # possible and only sets the sentinel when interactive login is truly required.
 if [ -x "$HOME/.local/bin/sb-auth-watch.sh" ]; then
   "$HOME/.local/bin/sb-auth-watch.sh" >> "$LOG" 2>&1 || true
 fi
-if [ -f "$SENTINEL" ]; then
+# The sentinel says outlook-cli is signed out. That stops the run only when the run
+# reads through outlook-cli: until 2026-12-14 it also stopped a run whose primary
+# backend, the Graph CLI, was signed in and answering. Such a run now goes on with
+# no fallback; a call the Graph CLI cannot answer fails with outlook-cli's own
+# code (4), which is the honest result. sb-auth-watch still owns the sentinel.
+if [ -f "$SENTINEL" ] && graph_reads_mail; then
+  echo "$(ts) — reauth sentinel present; continuing on the Graph CLI, no outlook-cli fallback" >> "$LOG"
+elif [ -f "$SENTINEL" ]; then
   echo "$(ts) — skip (reauth sentinel present after auth-watch)" >> "$LOG"
   # exit 75 (EX_TEMPFAIL), not 0, for the reason sb-teams-sync.sh records at its
   # own sentinel branch. Exiting 0 made systemd log SUCCESS for a sync that never

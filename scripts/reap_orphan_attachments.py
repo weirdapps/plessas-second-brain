@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Resolve attachment directories the registrar can never claim.
 
-`outlook-cli` writes binaries to data/attachments/<message_id>/ and a later pass
+`outlook-cli` writes binaries to a directory per message and a later pass
 registers them against `emails`. A Graph message id encodes the folder holding
 the message, so triaging one into Archive-<year> mints a NEW id and retires the
 old; deleting the message retires the id outright. The directory already written
@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from src.config import ATTACHMENTS_DIR, DEFAULT_DB, is_replica, replica_refusal  # noqa: E402
 from src.export.outlook_attachments import ORPHAN_GRACE_DAYS, is_abandoned_orphan  # noqa: E402
 from src.extract.attachment_pipeline import ingest_document  # noqa: E402
+from src.message_names import message_id_of  # noqa: E402
 from src.store.file_hashes import sha256_of_file  # noqa: E402
 from src.store.file_sweep import FULLY_HELD_SQL, load_policy  # noqa: E402
 from src.store.schema import get_connection  # noqa: E402
@@ -78,7 +79,7 @@ def _survey(
     dict[str, list[str]],
 ]:
     """Read the table once: claimed directories, what is held where, stored hashes, newest mail,
-    the (directory, filename) of every registered file, and where the unheld ones lie.
+    the (message id, filename) of every registered file, and where the unheld ones lie.
 
     A hash counts as stored only when its row's content is held (src/store/file_sweep.py's
     FULLY_HELD_SQL): a row whose file vanished before Phase 1, that this host could not read, that
@@ -98,8 +99,8 @@ def _survey(
                 "SELECT file_path FROM attachments WHERE file_path IS NOT NULL"
             )
         ]
-        referenced = {p.parent.name for p in paths}
-        registered = {(p.parent.name, p.name) for p in paths}
+        referenced = {message_id_of(p.parent.name) for p in paths}
+        registered = {(message_id_of(p.parent.name), p.name) for p in paths}
         hashes = {
             sha
             for (sha,) in conn.execute(
@@ -248,8 +249,9 @@ def _reap_strays(
     copy, and adopting it would detach it from the email it came with.
     """
     cutoff = time.time() - grace_days * 86400
+    message_id = message_id_of(msg_dir.name)
     for f in sorted(msg_dir.iterdir()):
-        if f.is_dir() or (msg_dir.name, f.name) in registered:
+        if f.is_dir() or (message_id, f.name) in registered:
             continue
         st = f.stat()
         if st.st_mtime > cutoff or (only_newer_than is not None and st.st_mtime < only_newer_than):
@@ -329,7 +331,7 @@ def reap_orphan_attachments(
     for msg_dir in sorted(base_dir.iterdir()):
         if not msg_dir.is_dir():
             continue
-        if msg_dir.name in referenced:
+        if message_id_of(msg_dir.name) in referenced:
             if not adopt_only:
                 _reap_strays(
                     msg_dir,

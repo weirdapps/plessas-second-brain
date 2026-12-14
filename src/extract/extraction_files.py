@@ -14,15 +14,15 @@ stored inside it is the one asked for: on a disk that folds case, the old name
 also finds the twin's file.
 """
 
-import hashlib
 import json
 from pathlib import Path
+
+from src.message_names import safe_name
 
 
 def extraction_path(directory: Path, message_id: str) -> Path:
     """The file the extraction of exactly `message_id` is written to."""
-    digest = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
-    return Path(directory) / f"{message_id}.{digest}.json"
+    return Path(directory) / f"{safe_name(message_id)}.json"
 
 
 def read_extraction(directory: Path, message_id: str) -> dict | None:

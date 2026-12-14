@@ -26,9 +26,9 @@ orphan reaper (scripts/reap_orphan_attachments.py), which knows the grace period
 unregistered download needs.
 
 Files are matched to rows by (directory name, filename), the registrar's own identity, never
-by absolute path. On the producer data/attachments is a symlink into /mnt/data, so one file is
-spelled two ways, and ingest_document files a document under abs(message_id) while its row
-keeps the negative id.
+by absolute path, the directory by the message id it stands for (src/message_names.py). On the
+producer data/attachments is a symlink into /mnt/data, so one file is spelled two ways,
+and ingest_document files a document under abs(message_id) while its row keeps the negative id.
 """
 
 import json
@@ -40,6 +40,7 @@ from pathlib import Path
 
 from src.config import DATA_ROOT
 from src.extract.ocr_garble import OCR_GARBLED
+from src.message_names import message_id_of
 from src.store.stamps import instant_sql
 
 SWEEP_POLICY_FILE = DATA_ROOT / "state" / "sweep-policy.json"
@@ -293,7 +294,7 @@ def registered_sql(conn: sqlite3.Connection) -> str:
 
 
 def _registered(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[tuple[int, ...], str]]:
-    """(directory name, filename) -> (attachment ids, the state their rows allow).
+    """(directory's message id, filename) -> (attachment ids, the state their rows allow).
 
     When several rows share a directory and name, the file is deletable only if every one of
     them allows it: the least-finished row decides.
@@ -318,7 +319,7 @@ def _registered(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[tuple[i
         else:
             state = DELETABLE
         p = Path(file_path)
-        key = (p.parent.name, p.name)
+        key = (message_id_of(p.parent.name), p.name)
         if key in known:
             ids, prev = known[key]
             state = max(state, prev, key=rank.__getitem__)
@@ -345,6 +346,7 @@ def classify_files(conn: sqlite3.Connection, root: Path) -> list[FileState]:
             entries = list(os.scandir(d.path))
         except OSError:
             continue
+        message_id = message_id_of(d.name)
         for e in entries:
             try:
                 if not e.is_file(follow_symlinks=False):
@@ -352,7 +354,7 @@ def classify_files(conn: sqlite3.Connection, root: Path) -> list[FileState]:
                 st = e.stat(follow_symlinks=False)
             except FileNotFoundError:
                 continue
-            ids, state = known.get((d.name, e.name), ((), UNREGISTERED))
+            ids, state = known.get((message_id, e.name), ((), UNREGISTERED))
             found.append(FileState(Path(e.path), state, st.st_size, st.st_mtime, ids))
     return found
 

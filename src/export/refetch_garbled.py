@@ -40,10 +40,10 @@ as JSON {state, attempts, last_attempt_at, and fetched_at or gone_at}; a record 
 also says "by": "lookup", and in which folder the message matched:
 
     fetched    the download held a file with the row's sha256 (a row with no hash: its name and
-               size). It is copied to the directory and name the row's path records, under the
-               attachments root; attachments.file_path names it there, since the image pass
-               reads that path, file_removed_at is cleared, and a missing hash is recorded. The
-               mark stays, so `reextract --garbled` takes the row, and the sweep keeps the file
+               size). It is copied to its message's directory under the attachments root, and
+               the name the row's path records; attachments.file_path names it there, since the
+               image pass reads that path, file_removed_at is cleared, and a
+               missing hash is recorded. The mark stays, so `reextract --garbled` takes the row, and the sweep keeps the file
                until a reading of it is recorded after the fetch (file_sweep.REFETCHED_UNREAD_SQL)
     unmatched  the download held no such file. Not asked for again
     gone       every id answered 404: the mailbox no longer holds the message. For the lookup:
@@ -96,6 +96,7 @@ from src.export.mail_reconcile import (
 )
 from src.export.outlook_cli import OutlookCliAuthRequired, OutlookCliError, run_outlook_cli
 from src.export.outlook_cli import not_found as _not_found
+from src.message_names import is_bare_id, message_id_of, safe_name
 from src.store.file_hashes import locate_file, sha256_of_file
 from src.store.file_sweep import OCR_GARBLED_SQL, REFETCH_KEY, SWEEP_INDEX
 from src.store.schema import get_connection
@@ -209,7 +210,7 @@ class Row:
 
     @property
     def directory(self) -> str:
-        return Path(self.file_path).parent.name
+        return message_id_of(Path(self.file_path).parent.name)
 
     @property
     def name(self) -> str:
@@ -393,8 +394,9 @@ def _copy_into_place(source: Path, dest: Path) -> None:
 
 
 def _put_back(rows: list[Row], download: Path, root: Path) -> dict[int, tuple[Path, str]]:
-    """Copy each row's file out of a message's download to the directory and name its path
-    records, under `root`. Matched by sha256, or by name and size for a row with no hash."""
+    """Copy each row's file out of a message's download to its message's directory under `root`
+    (src/message_names.py) and the name its path records. Matched by sha256, or by name and size
+    for a row with no hash."""
     files = [
         (f, f.stat().st_size, sha256_of_file(f)) for f in sorted(download.iterdir()) if f.is_file()
     ]
@@ -406,7 +408,10 @@ def _put_back(rows: list[Row], download: Path, root: Path) -> dict[int, tuple[Pa
             else:
                 found = f.name in (row.name, row.filename) and row.file_size in (None, size)
             if found:
-                dest = root / row.directory / row.name
+                directory = row.directory
+                if is_bare_id(directory):
+                    directory = safe_name(directory)
+                dest = root / directory / row.name
                 _copy_into_place(f, dest)
                 placed[row.attachment_id] = (dest, sha)
                 break

@@ -1906,6 +1906,37 @@ On the Mac that runs the WhatsApp bridge, pull the checkout the snapshot job run
 snapshot then carries the id-number pairs, and the next whatsapp-sync joins each contact's
 chat under a number to their chat under an anonymous id.
 
+### Before moving the data home to a disk that folds letter case
+
+No schema change. Message ids are case-sensitive, and two can differ in letter case alone, so
+on macOS's default disk the directories or files of such a pair would be one. New names carry a
+digest of the id (`src/message_names.py`); this renames the ones written before. Every reader
+takes both names, so it can run at any time after the code is there, on the host that holds the
+tree, before the copy:
+
+1. `python -m src.cli maint case-safe-names` counts and changes nothing: what it would rename,
+   the recorded paths it would update, the conflicts, the files of one directory it would tell
+   apart, the names that collide now by top-level directory, and how many attachment rows find
+   their file. Keep the output.
+2. Stop every `sb-*` timer and let the running units finish. `--apply` holds
+   `state/sync.lock` and exits 1 when a sync has it, but the exports, the nightly passes and
+   the sweep take no lock.
+3. `python -m src.cli maint case-safe-names --apply`. It commits an item's rows, then renames
+   it, so a run that was stopped is finished by running it again; do that before the timers
+   start. It deletes nothing and overwrites nothing with other content. Exit 1 means a conflict
+   (the new name exists with other content; that item is left as it was), a rename that failed, a
+   row that lost its file, or a name still unsafe; each is printed.
+4. `python -m src.cli maint case-safe-names --verify` exits 0 when no two names in one directory,
+   anywhere under the data home, are equal once case is folded, and no name or recorded path
+   holds a bare id. It walks the whole tree, the directories this command does not rename
+   included. Compare its count of rows that find their file with step 1's.
+5. Start the timers, or copy the tree.
+
+`attachments.file_path` stays absolute: only the directory's name in it changes. A row recorded
+under another root is found by `locate_file`, which takes the directory and name under this
+host's root. Phase 1 (`process-attachments`) and the image pass open the recorded path as it is,
+so on a new host the data home must also answer at the old one's path, or the rows be rewritten.
+
 ### Schema notes
 
 A store that missed several releases takes every migration since its version in

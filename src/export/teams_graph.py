@@ -25,7 +25,8 @@ Chat, channel and message ids are teams-cli's. The rest is translated here, exce
 the Graph CLI does not give, which a live mode would have to settle first:
 
   - the content of a system message (who joined, who was on a call): its event name only;
-  - the sender of a system message or of an app;
+  - the sender of a system message or of an app, and now and then a person's name (the id
+    is there);
   - of a file sent with a message (properties.files), more than its name and address;
   - the second of an edit, and a message's reactions;
   - some notices: no row at all for FileAdd and TopicTopicUpdated, and now and then none

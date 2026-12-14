@@ -51,7 +51,9 @@ CALL_TIMEOUT_S = 20.0
 MIN_CALL_S = 2.0
 MAX_ERRORS_IN_A_ROW = 3
 CHAT_MESSAGES = 50
-CHANNEL_POSTS = 20
+# More than the 20 of teams-cli's page, which is ordered by last activity. The Graph CLI's is
+# not quite, so a thread of the one can lie past the same length of the other.
+CHANNEL_POSTS = 50
 LISTED_CHATS = 100
 MEMBER_READS = 2
 CHANNEL_READS = 3
@@ -228,6 +230,9 @@ def _messages(payload: Any) -> Rows:
             "deleted": int(properties.get("deletetime") or 0),
             # To the minute: the Graph CLI gives no seconds.
             "edited": int(properties.get("edittime") or 0) // 60_000,
+            "_name_in_token_only": not (
+                message.get("imDisplayName") or message.get("imdisplayname")
+            ),
         }
     return rows
 
@@ -248,7 +253,13 @@ def _known(field: str, a: dict, b: dict) -> str | None:
             return "event_sender"
         return "app_sender" if new is None and old.startswith("28:") else None
     if field == "sender_name":
-        return "event_sender" if both_system and b[field] is None else None
+        if b[field] is not None:
+            return None
+        if both_system:
+            return "event_sender"
+        # The same person, whom teams-cli's message names in its token alone.
+        same = a["sender_mri"] and a["sender_mri"] == b["sender_mri"]
+        return "sender_name_blank_on_graph" if same and a["_name_in_token_only"] else None
     if field == "message_type":
         # Which of the two a message was sent as is not given; its markup decides here.
         return "text_or_html" if {a[field], b[field]} <= _PERSON_TYPES else None

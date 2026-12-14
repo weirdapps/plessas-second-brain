@@ -256,6 +256,75 @@ def test_what_the_graph_cli_cannot_give_is_counted_apart(old, new, known):
     assert event["outcome"] == "match" and event["known"] == known
 
 
+TOKEN_NAME = {"imdisplayname": None, "fromDisplayNameInToken": "Alpha, Al"}
+
+
+def test_a_name_teams_cli_has_in_the_token_alone_may_be_blank():
+    event = _compare({"messages": [_old(**TOKEN_NAME)]}, [_new(**{"from": ""})])
+    assert event["outcome"] == "match" and event["known"] == {"sender_name_blank_on_graph": 1}
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({}, {"from": ""}),  # teams-cli's message names the sender itself
+        (TOKEN_NAME, {"from": "Beta, Bo"}),
+        (TOKEN_NAME, {"from": "", "fromId": "bbbbbbbb-0000-4000-8000-000000000002"}),
+        (TOKEN_NAME, {"from": "", "fromId": ""}),
+    ],
+)
+def test_any_other_missing_or_different_name_is_a_mismatch(old, new):
+    event = _compare({"messages": [_old(**old)]}, [_new(**new)])
+    assert event["outcome"] == "mismatch" and event["fields"]["sender_name"] == 1
+    assert "known" not in event
+
+
+CHANNEL_ARGS = ["list-messages", "--team", "t", "--channel", "19:c@thread.tacv2"]
+
+
+def _page(args, rows):
+    """The Graph CLI's page of `rows`, as long as it was asked for."""
+    size = int(args[args.index("--top") + 1])
+    return {"data": rows[:size], **({"nextSkip": size} if len(rows) > size else {})}
+
+
+def _compare_channel(found):
+    """20 posts of teams-cli's against a Graph page of 60, whose place 25 is `found`."""
+
+    def minute(n):
+        return {"createdUtc": f"2026-12-01T0{n // 60}:{n % 60:02}:00Z", "id": str(1000 + n)}
+
+    posts = [
+        {"id": p["id"], "message": p, "replies": {"messages": []}}
+        for p in (
+            _old(id=str(1000 + n), composetime=f"2026-12-01T01:{n - 60:02}:00Z", content="<p>x</p>")
+            for n in range(99, 79, -1)
+        )
+    ]
+    rows = [_new(**minute(n), body="<p>x</p>") for n in range(99, 39, -1)]
+    moved = rows.pop(10)
+    if found:
+        rows.insert(25, moved)
+    teams_shadow.note(CHANNEL_ARGS, {"posts": posts})
+    with (
+        patch.object(teams_graph, "_run", side_effect=lambda args, *a, **k: _page(args, rows)),
+        patch.object(teams_cli, "run_teams_cli", return_value={"posts": posts}),
+    ):
+        teams_shadow.run(30)
+    (event,) = _units()
+    return event, moved["id"]
+
+
+def test_a_thread_further_down_the_graph_clis_page_is_found():
+    event, _ = _compare_channel(found=True)
+    assert event["outcome"] == "match" and event["count"] == 20
+
+
+def test_a_thread_the_graph_cli_does_not_give_is_still_a_mismatch():
+    event, gone = _compare_channel(found=False)
+    assert event["outcome"] == "mismatch" and event["only_teams_cli"] == [gone]
+
+
 @pytest.mark.parametrize(
     ("message_type", "outcome"),
     [("ThreadActivity/FileAdd", "match"), ("Event/Call", "mismatch")],

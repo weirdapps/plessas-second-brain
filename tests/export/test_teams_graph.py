@@ -4,13 +4,17 @@ The shapes are those both CLIs gave on 2026-12-14 (Graph CLI 2.8.1); every id, n
 text here is invented.
 """
 
-from unittest.mock import patch
+import subprocess
+from datetime import UTC
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from src.export import teams_graph
 from src.export.graph_cli import GraphCliUnsupported
 from src.export.teams_export import _classify_chat_kind
+from tests.patching import unset_env
 
 CHAT = "19:invented@thread.v2"
 USER = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -215,3 +219,70 @@ def test_other_verbs_are_refused():
     for args in ([], ["send-message"], ["resolve-mri", "8:orgid:x"]):
         with pytest.raises(GraphCliUnsupported):
             teams_graph.translate(args, 9)
+
+
+ATHENS = ZoneInfo("Europe/Athens")
+
+
+@pytest.mark.parametrize(
+    ("zone", "given", "utc"),
+    [
+        (UTC, "2026-12-01 09:00", "2026-12-01T09:00"),
+        (ATHENS, "2026-12-01 09:00", "2026-12-01T07:00"),
+        (ATHENS, "2026-07-01 00:30", "2026-06-30T21:30"),
+        # The clocks go forward at 03:00 and back at 04:00.
+        (ATHENS, "2026-03-29 02:59", "2026-03-29T00:59"),
+        (ATHENS, "2026-03-29 04:00", "2026-03-29T01:00"),
+        (ATHENS, "2026-10-25 02:59", "2026-10-24T23:59"),
+        (ATHENS, "2026-10-25 04:00", "2026-10-25T02:00"),
+    ],
+)
+def test_a_listing_time_is_read_in_the_graph_clis_zone(zone, given, utc):
+    with patch.object(teams_graph, "_run", return_value={"data": [_listed(lastMessage=given)]}):
+        (chat,) = teams_graph.translate(["list-chats"], 9, zone)["chats"]
+    assert chat["lastMessage"]["composeTime"] == f"{utc}:00.0000000Z"
+
+
+def test_an_edit_is_in_the_graph_clis_zone_and_created_utc_is_not():
+    row = _row(edited="2026-12-01 11:05")
+    with patch.object(teams_graph, "_run", return_value={"data": [{**row, "replies": [row]}]}):
+        (msg,) = teams_graph.translate(["list-messages", "--chat", CHAT], 9, ATHENS)["messages"]
+        (post,) = teams_graph.translate(
+            ["list-messages", "--team", "team-1", "--channel", "c"], 9, ATHENS
+        )["posts"]
+    for message in (msg, post["message"], *post["replies"]["messages"]):
+        assert message["properties"]["edittime"] == "1796115900000"
+        assert message["composetime"].startswith("2026-12-01T09:00:00.12")
+
+
+@pytest.mark.parametrize(
+    ("printed", "code", "name"),
+    [
+        ("Europe/Athens\n", 0, "Europe/Athens"),
+        ("(not set)\n", 0, "UTC"),  # 2.8.1
+        ("", 0, "UTC"),
+        ("No/Such_Zone\n", 0, "UTC"),
+        ("Europe\n", 0, "UTC"),
+        ("Europe/Athens\n", 1, "UTC"),
+    ],
+)
+def test_the_configured_zone_and_utc_when_there_is_none(monkeypatch, printed, code, name):
+    monkeypatch.setenv("GRAPH_CLI_PATH", "/opt/graph-cli")
+    done = MagicMock(returncode=code, stdout=printed, stderr="")
+    with patch.object(teams_graph, "_spawn", return_value=done) as spawn:
+        assert str(teams_graph.configured_zone(9)) == name
+    assert spawn.call_args.args[0] == ["/opt/graph-cli", "config", "get", "timezone"]
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError(), subprocess.TimeoutExpired("x", 9)])
+def test_a_zone_that_cannot_be_read_is_utc(monkeypatch, failure):
+    monkeypatch.setenv("GRAPH_CLI_PATH", "/opt/graph-cli")
+    with patch.object(teams_graph, "_spawn", side_effect=failure):
+        assert teams_graph.configured_zone(9) is UTC
+
+
+def test_without_a_graph_cli_the_zone_is_utc_and_the_first_read_says_why(monkeypatch):
+    unset_env(monkeypatch, "GRAPH_CLI_PATH")
+    assert teams_graph.configured_zone(9) is UTC
+    with pytest.raises(GraphCliUnsupported):
+        teams_graph.translate(["list-teams"], 9)

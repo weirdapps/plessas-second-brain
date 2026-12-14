@@ -35,7 +35,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 from typing import Any
 
@@ -223,6 +223,9 @@ def _messages(payload: Any) -> Rows:
 _OLD_QUOTE = re.compile(
     r'<blockquote\b[^>]*\bitemid="(\d+)"[^>]*>.*?</blockquote>', re.IGNORECASE | re.DOTALL
 )
+_OLD_FORWARD = re.compile(
+    r'<blockquote\b[^>]*\bitemtype="[^"]*/Forward"[^>]*>.*?</blockquote>', re.IGNORECASE | re.DOTALL
+)
 _NEW_QUOTE = re.compile(r'<attachment\b[^>]*\bid="(\d+)"[^>]*>(?:\s*</attachment>)?', re.IGNORECASE)
 _PERSON_TYPES = {"Text", "RichText/Html", "RichText/Media_Card"}
 
@@ -247,11 +250,19 @@ def _known(field: str, a: dict, b: dict) -> str | None:
     if field == "content_text":
         if both_system:
             return "event_content"
-        quoted = _OLD_QUOTE.findall(a["_html"])
-        if quoted and quoted == _NEW_QUOTE.findall(b["_html"]):
-            rest = (_OLD_QUOTE.sub("", a["_html"]), _NEW_QUOTE.sub("", b["_html"]))
-            mine, theirs = (redact_secrets(_message_text(html)).strip() for html in rest)
-            return "quoted_text" if mine == theirs else None
+        # A forwarded message leaves the same empty element as a quote, but teams-cli's
+        # gives no id to check it by.
+        left = _NEW_QUOTE.findall(b["_html"])
+        quoted, forwarded = _OLD_QUOTE.findall(a["_html"]), _OLD_FORWARD.findall(a["_html"])
+        if quoted and quoted == left:
+            old, why = _OLD_QUOTE, "quoted_text"
+        elif forwarded and len(forwarded) == len(left):
+            old, why = _OLD_FORWARD, "forwarded_text"
+        else:
+            return None
+        rest = (old.sub("", a["_html"]), _NEW_QUOTE.sub("", b["_html"]))
+        mine, theirs = (redact_secrets(_message_text(html)).strip() for html in rest)
+        return why if mine == theirs else None
     return None
 
 
@@ -378,7 +389,7 @@ class Step:
     compare: Callable[[Unit, Any], dict]
 
 
-def _messages_step(verb: str, unit: Unit) -> Step:
+def _messages_step(verb: str, unit: Unit, zone: tzinfo) -> Step:
     size = CHANNEL_POSTS if verb == "channel-messages" else CHAT_MESSAGES
     if verb == "channel-messages":
         name = unit.args[unit.args.index("--channel") + 1]
@@ -387,20 +398,24 @@ def _messages_step(verb: str, unit: Unit) -> Step:
         name = unit.args[unit.args.index("--chat") + 1]
         where = ["--chat", name]
     args = ["list-messages", "--page-size", str(size), *where]
-    return Step(verb, name, unit, partial(teams_graph.translate, args), _compare_messages)
+    return Step(
+        verb, name, unit, partial(teams_graph.translate, args, zone=zone), _compare_messages
+    )
 
 
-def _members_step(chat_id: str, unit: Unit) -> Step:
+def _members_step(chat_id: str, unit: Unit, zone: tzinfo) -> Step:
     def compare(listing: Unit, chat: dict) -> dict:
         def members(rows: Rows) -> Rows:
             return {k: {"member_mris": r["member_mris"]} for k, r in rows.items() if k == chat_id}
 
         return _verdict(members(listing.payload), members(_chats({"chats": [chat]})))
 
-    return Step("chat-members", chat_id, unit, partial(teams_graph.read_chat, chat_id), compare)
+    return Step(
+        "chat-members", chat_id, unit, partial(teams_graph.read_chat, chat_id, zone=zone), compare
+    )
 
 
-def _units() -> list[Step]:
+def _units(zone: tzinfo) -> list[Step]:
     """The comparisons of this run, in order, for as long as its budget lasts."""
     steps = []
     for verb, key in (("list-teams", "teams"), ("list-channels", "channels")):
@@ -410,7 +425,9 @@ def _units() -> list[Step]:
                 return _verdict(_named(u.payload, key), _named(answer, key))
 
             args = unit.args
-            steps.append(Step(verb, args[-1], unit, partial(teams_graph.translate, args), named))
+            steps.append(
+                Step(verb, args[-1], unit, partial(teams_graph.translate, args, zone=zone), named)
+            )
     for unit in _kept.get("list-chats", []):
         args = ["list-chats", "--limit", str(LISTED_CHATS)]
         steps.append(
@@ -418,16 +435,16 @@ def _units() -> list[Step]:
                 "list-chats",
                 "newest",
                 unit,
-                partial(teams_graph.translate, args),
+                partial(teams_graph.translate, args, zone=zone),
                 _compare_chats,
             )
         )
         newest = sorted(unit.payload, key=lambda k: unit.payload[k]["last_message_at"])
         recent = newest[-LISTED_CHATS:]
         for chat_id in random.sample(recent, min(MEMBER_READS, len(recent))):
-            steps.append(_members_step(chat_id, unit))
+            steps.append(_members_step(chat_id, unit, zone))
     messages = [
-        _messages_step(verb, unit)
+        _messages_step(verb, unit, zone)
         for verb in ("channel-messages", "chat-messages")
         for unit in _kept.get(verb, [])
     ]
@@ -474,8 +491,9 @@ def _run(budget_s: float) -> None:
     def left() -> float:
         return budget_s - (time.monotonic() - started)
 
+    zone = teams_graph.configured_zone(int(min(CALL_TIMEOUT_S, budget_s)))
     errors = compared = 0
-    for step in _units():
+    for step in _units(zone):
         allowed = min(CALL_TIMEOUT_S, left())
         if allowed < MIN_CALL_S or errors >= MAX_ERRORS_IN_A_ROW:
             break
@@ -504,6 +522,7 @@ def _run(budget_s: float) -> None:
             "verb": "run",
             "outcome": "done",
             "compared": compared,
+            "zone": str(zone),
             "seconds": round(time.monotonic() - started, 1),
         }
     )

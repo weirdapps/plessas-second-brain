@@ -218,8 +218,8 @@ Environment=SB_TEAMS_BACKEND=shadow GRAPH_CLI_PATH=<absolute path of the Graph C
 
 Delete the drop-in to switch it off. One hourly run in three compares
 (`SB_TEAMS_SHADOW_EVERY`, 1 for every run), with the messages of at most 12 chats and
-channels (`SB_TEAMS_SHADOW_UNITS`). The Graph CLI's times are read as UTC, so its own
-`timezone` setting must be unset or UTC.
+channels (`SB_TEAMS_SHADOW_UNITS`). Each run reads the Graph CLI's own
+`timezone` setting and converts its times, so that setting can be any zone.
 
 ```bash
 ./brain teams-backend-report --since 2026-12-15
@@ -227,7 +227,7 @@ channels (`SB_TEAMS_SHADOW_UNITS`). The Graph CLI's times are read as UTC, so it
 
 The gate to the next stage is 14 days without a mismatch. The report lists apart, as
 known differences, what the Graph CLI cannot give, such as the quote inside a quoted
-answer or the content of a call record; the next stage needs a decision on each. The
+answer, the text of a forwarded message or the content of a call record; the next stage needs a decision on each. The
 events file, `data/teams_backend_events.jsonl`, holds ids, counts, field names and
 hashes, no text and no name.
 

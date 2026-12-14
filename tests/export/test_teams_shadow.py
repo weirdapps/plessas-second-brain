@@ -6,7 +6,9 @@ Every id, name and text here is invented.
 
 import json
 import subprocess
+from datetime import UTC
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -36,6 +38,7 @@ def shadow(monkeypatch):
     EVENTS.unlink(missing_ok=True)
     monkeypatch.setenv("SB_TEAMS_BACKEND", "shadow")
     monkeypatch.setenv("SB_TEAMS_SHADOW_EVERY", "1")
+    monkeypatch.setattr(teams_graph, "configured_zone", lambda timeout_sec: UTC)
     teams_shadow.reset()
     yield
     teams_shadow.reset()
@@ -144,6 +147,9 @@ def test_a_change_between_the_two_reads_settles_on_a_second_read():
     assert event["outcome"] == "match" and event["settled"] is True
 
 
+FORWARD = (
+    '<blockquote itemscope itemtype="http://example.invalid/Forward"><p>passed on</p></blockquote>'
+)
 QUOTE = '<blockquote itemtype="x/Reply" itemid="77"><strong>Beta, Bo</strong><p>earlier</p></blockquote>'
 
 
@@ -154,6 +160,11 @@ QUOTE = '<blockquote itemtype="x/Reply" itemid="77"><strong>Beta, Bo</strong><p>
             {"content": QUOTE + "<p>agreed</p>"},
             {"body": '<attachment id="77"></attachment><p>agreed</p>'},
             {"quoted_text": 1},
+        ),
+        (
+            {"content": FORWARD + "<p>see this</p>"},
+            {"body": '<attachment id="77"></attachment><p>see this</p>'},
+            {"forwarded_text": 1},
         ),
         ({"from": "28:app-1"}, {"fromId": ""}, {"app_sender": 1}),
         ({"messagetype": "Text"}, {}, {"text_or_html": 1}),
@@ -169,9 +180,10 @@ def test_what_the_graph_cli_cannot_give_is_counted_apart(old, new, known):
     assert event["outcome"] == "match" and event["known"] == known
 
 
-def test_a_quote_does_not_excuse_other_text():
+@pytest.mark.parametrize("block", [QUOTE, FORWARD])
+def test_a_quote_does_not_excuse_other_text(block):
     event = _compare(
-        {"messages": [_old(content=QUOTE + "<p>agreed</p>")]},
+        {"messages": [_old(content=block + "<p>agreed</p>")]},
         [_new(body='<attachment id="77"></attachment><p>refused</p>')],
     )
     assert event["outcome"] == "mismatch" and event["fields"] == {"content_text": 1}
@@ -250,6 +262,21 @@ def test_the_chat_listing_names_what_differs():
     got = _discover([_old_chat(3)], [_new_chat(3, title="Renamed", lastMessage="2026-12-03 08:00")])
     assert got["list-chats"]["fields"] == {"topic": 1, "last_message_at": 1}
     assert "Renamed" not in EVENTS.read_text()
+
+
+def test_listing_times_in_the_hosts_zone_match_and_the_zone_is_read_once():
+    zone = MagicMock(return_value=ZoneInfo("Europe/Athens"))
+    with patch.object(teams_graph, "configured_zone", zone):
+        got = _discover(
+            [_old_chat(2), _old_chat(3)],
+            [
+                _new_chat(3, lastMessage="2026-12-03 11:00"),
+                _new_chat(2, lastMessage="2026-12-02 11:00"),
+            ],
+        )
+    assert got["list-chats"]["outcome"] == "match" and got["list-chats"]["count"] == 2
+    assert zone.call_count == 1
+    assert _events()[-1]["zone"] == "Europe/Athens"
 
 
 def test_a_chat_the_graph_cli_only_lists_may_lack_its_title():

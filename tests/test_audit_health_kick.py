@@ -16,7 +16,8 @@ HEALTH_CHECK_PATH = Path(__file__).parent.parent / "scripts" / "health_check.py"
 
 
 @pytest.fixture
-def hc():
+def hc(monkeypatch):
+    monkeypatch.delenv("BRAIN_ROLE")  # a Mac here is a replica; conftest declares the producer
     spec = importlib.util.spec_from_file_location("health_check", HEALTH_CHECK_PATH)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

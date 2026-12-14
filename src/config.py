@@ -102,9 +102,14 @@ def query_stemming() -> bool:
 REPLICA_STAMP = Path.home() / ".second-brain" / "db-pull.stamp"
 
 
+def declared_role() -> str:
+    """BRAIN_ROLE as this host states it: "producer", "replica", or "" when unset."""
+    return os.environ.get("BRAIN_ROLE", "").strip().lower()
+
+
 def is_replica() -> bool:
     """Whether this host holds a pulled copy of the database, not the original."""
-    role = os.environ.get("BRAIN_ROLE", "").strip().lower()
+    role = declared_role()
     if role in ("producer", "replica"):
         return role == "replica"
     return REPLICA_STAMP.exists()
@@ -118,14 +123,14 @@ def is_pulled_copy() -> bool:
     overrides the stamp, as it does for is_replica(). BRAIN_ROLE=replica alone is not
     enough: the producer serves with it while its timers write the same file.
     """
-    if os.environ.get("BRAIN_ROLE", "").strip().lower() == "producer":
+    if declared_role() == "producer":
         return False
     return REPLICA_STAMP.exists()
 
 
 def replica_refusal(what: str) -> str:
     """The message that refuses `what` on a host where is_replica() holds."""
-    if os.environ.get("BRAIN_ROLE", "").strip().lower() == "replica":
+    if declared_role() == "replica":
         why = "BRAIN_ROLE=replica"
     else:
         why = f"{REPLICA_STAMP} exists"

@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -40,6 +41,7 @@ from src.config import (  # noqa: E402
     SHAREPOINT_DATA_DIR,
     SHAREPOINT_HOST,
     WHATSAPP_SNAPSHOT,
+    declared_role,
     is_replica,
 )
 from src.export.outlook_attachments import (  # noqa: E402
@@ -309,9 +311,26 @@ SYSTEMD_SERVICES = {
 
 IS_MACOS = sys.platform == "darwin"
 
+
+def mac_producer() -> bool:
+    """A Mac that builds the store: BRAIN_ROLE=producer on macOS.
+
+    Any other Mac is a replica whose jobs run elsewhere. Read at each call, so the role is
+    stated in one place, the environment. On a Mac producer the sb-* jobs are launchd system
+    daemons, "<prefix>.<unit name>", and keep their unit names in this report.
+    """
+    return IS_MACOS and declared_role() == "producer"
+
+
 # Platform-native identifiers for the jobs auto_fix needs to (re)start.
-AUTH_WATCH_JOB = f"{LABEL_PREFIX}.auth-watch" if IS_MACOS else "sb-auth-watch.service"
-LOADER_JOB = f"{LABEL_PREFIX}-sync" if IS_MACOS else "sb-daily-sync.service"
+_MAC_REPLICA = IS_MACOS and not mac_producer()
+AUTH_WATCH_JOB = f"{LABEL_PREFIX}.auth-watch" if _MAC_REPLICA else "sb-auth-watch.service"
+LOADER_JOB = f"{LABEL_PREFIX}-sync" if _MAC_REPLICA else "sb-daily-sync.service"
+
+# Where the script launchd starts around each job leaves "<exit code> <epoch>" of the last
+# finished run, one file per job: launchd itself keeps no end time.
+JOB_RECORD_DIR = Path.home() / ".local" / "state" / "jobctl"
+_LAUNCHD_ROW = re.compile(r"^\s*(\S+)\s+\S+\s+(\S+\.(sb-[\w-]+|telegram-brain))\s*$")
 
 
 def launchctl_bin() -> str:
@@ -336,6 +355,30 @@ def systemctl_bin() -> str:
     return shutil.which("systemctl") or "systemctl"
 
 
+def launchd_jobs() -> dict[str, dict]:
+    """{unit: {"label", "running"}} for each job of ours in launchd's system domain.
+
+    Needs no root. Raises OSError when launchd does not answer, so that silence never
+    reads as "no jobs".
+    """
+    try:
+        out = subprocess.run(
+            [launchctl_bin(), "print", "system"], capture_output=True, text=True, timeout=30
+        )
+    except subprocess.SubprocessError as e:
+        raise OSError(f"launchctl did not answer ({type(e).__name__})") from None
+    _, found, services = (out.stdout or "").partition("\n\tservices = {\n")
+    if out.returncode != 0 or not found:
+        raise OSError(f"launchctl could not list the jobs (exit {out.returncode})")
+    jobs = {}
+    for line in services.partition("\n\t}")[0].splitlines():
+        row = _LAUNCHD_ROW.match(line)
+        if row:
+            pid, label, name = row.groups()
+            jobs[f"{name}.service"] = {"label": label, "running": pid not in ("0", "-")}
+    return jobs
+
+
 def kick_job(label: str):
     """(Re)start a scheduled job by its platform-native identifier:
     `launchctl kickstart` on macOS, `systemctl --user start` on Linux (VPS).
@@ -344,7 +387,19 @@ def kick_job(label: str):
     waits for the whole job. The 30 s timeout then killed the client while
     systemd went on running the job, so the report said "Failed to kick" for a
     sync that finished seven minutes later.
+
+    On a Mac producer the job is a system daemon: starting it takes root, through a
+    sudoers rule for this one command.
     """
+    if mac_producer():
+        job = launchd_jobs().get(label)
+        if job is None:
+            raise OSError(f"{label} is not loaded")
+        return subprocess.run(
+            ["/usr/bin/sudo", "-n", launchctl_bin(), "kickstart", f"system/{job['label']}"],
+            capture_output=True,
+            timeout=30,
+        )
     if IS_MACOS:
         uid = os.getuid()
         return subprocess.run(
@@ -1168,6 +1223,10 @@ RESTIC_DONE = "backup completed "
 RESTIC_LOOKBACK = timedelta(days=7)
 
 
+# A Mac producer has no journal: its root daemon appends the same line to this log.
+RESTIC_LOG = Path("/var/log/restic-backup.log")
+
+
 def _restic_completions(text: str) -> list[datetime]:
     """The times named by the "backup completed <ISO time>" lines; a line without one is
     skipped, so only a stated time counts as a backup."""
@@ -1188,12 +1247,23 @@ def check_restic(run=None, now=None):
     restic ran every night and nothing read its journal, so a repository that stopped
     accepting snapshots would have gone unseen like the backups before check_backups.
     STALE past a day and a half, or with no completed backup in the last week, which fails
-    the freshness ping. A host without the unit (a replica, a Mac, CI) is not judged. A
-    journal that cannot be read is a WARN; nothing here raises into the report.
+    the freshness ping. A host without the unit (a replica, CI) is not judged. A
+    journal that cannot be read is a WARN; nothing here raises into the report. A Mac
+    producer is judged by its log file, and one that is missing or unreadable is STALE.
     """
     run = run or subprocess.run
     now = now or datetime.now(UTC)
     row: dict = {"name": "Restic", "total": "?", "age": None}
+    if mac_producer():
+        try:
+            text = RESTIC_LOG.read_text(errors="replace")
+        except OSError as e:
+            return {
+                **row,
+                "status": "STALE",
+                "note": f"{RESTIC_LOG} could not be read ({type(e).__name__})",
+            }
+        return _restic_verdict(row, text, now, str(RESTIC_LOG))
     try:
         unit = run(
             [systemctl_bin(), "cat", RESTIC_UNIT], capture_output=True, text=True, timeout=30
@@ -1226,14 +1296,19 @@ def check_restic(run=None, now=None):
             "status": "WARN",
             "note": f"the journal could not be read (exit {result.returncode})",
         }
-    stamps = _restic_completions(result.stdout or "")
+    return _restic_verdict(row, result.stdout or "", now, "the journal")
+
+
+def _restic_verdict(row: dict, text: str, now: datetime, where: str) -> dict:
+    """The Restic row from the completion lines of the last week in `text`."""
+    stamps = [t for t in _restic_completions(text) if t >= now - RESTIC_LOOKBACK]
     if not stamps:
         days = RESTIC_LOOKBACK.days
         return {
             **row,
             "total": 0,
             "status": "STALE",
-            "note": f"no '{RESTIC_DONE.strip()}' in the journal for {days} days",
+            "note": f"no '{RESTIC_DONE.strip()}' in {where} for {days} days",
         }
     age = max(timedelta(0), now - max(stamps))
     stale = age > STALE_THRESHOLDS["restic"]
@@ -2698,8 +2773,57 @@ def _check_jobs_systemd(units: dict[str, str] | None = None):
     return results
 
 
+def _last_run(unit: str, now: datetime) -> tuple[datetime, int] | None:
+    """(ended, exit code) of a job's last finished run on a Mac producer, or None when its
+    record is missing, unreadable or dated in the future (it would never go stale)."""
+    try:
+        code, epoch = (JOB_RECORD_DIR / unit.removesuffix(".service")).read_text().split()
+        ended = datetime.fromtimestamp(int(epoch), UTC)
+        return (ended, int(code)) if ended <= now + timedelta(minutes=5) else None
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _mac_producer_units(loaded: dict[str, dict]) -> dict[str, str]:
+    """{unit: description}, as systemd_units gives it: the list kept here plus every job
+    launchd holds."""
+    extra = {
+        unit: SYSTEMD_SERVICES.get(unit, unit.removesuffix(".service"))
+        for unit in loaded
+        if unit not in SYSTEMD_UNITS
+    }
+    return {**SYSTEMD_UNITS, **extra}
+
+
+def _check_jobs_mac_producer(now: datetime | None = None) -> dict[str, dict]:
+    """Each job's state from launchd and its last exit code from its record. A loaded job
+    that never left a record reads NO RECORD, which is an issue like a failure."""
+    now = now or datetime.now(UTC)
+    try:
+        loaded = launchd_jobs()
+    except OSError as e:
+        return {u: {"desc": d, "status": f"ERROR: {e}"} for u, d in SYSTEMD_UNITS.items()}
+    results = {}
+    for unit, desc in _mac_producer_units(loaded).items():
+        last = _last_run(unit, now)
+        if unit not in loaded:
+            status = "NOT_LOADED"
+        elif loaded[unit]["running"]:
+            status = "RUNNING"
+        elif unit in SYSTEMD_SERVICES:
+            status = "FAIL(not running)"
+        elif last is None:
+            status = "NO RECORD"
+        else:
+            status = "OK" if last[1] == 0 else f"FAIL(exit={last[1]})"
+        results[unit] = {"desc": desc, "status": status}
+    return results
+
+
 def check_jobs():
     """Scheduled-job status — launchd on macOS, systemd --user on Linux (VPS)."""
+    if mac_producer():
+        return _check_jobs_mac_producer()
     return _check_jobs_launchd() if IS_MACOS else _check_jobs_systemd(systemd_units())
 
 
@@ -2725,7 +2849,7 @@ def check_sync_logs(log_dir: Path | None = None):
     # demanding one there would invent a permanent MISSING out of nothing, which
     # is exactly how conversation-sync and news-sync came to be reported missing
     # on the Mac: derived from a registry that describes the other platform.
-    if IS_MACOS:
+    if IS_MACOS and not mac_producer():
         log_files["db_pull"] = log_dir / "db-pull.log"
     for name, path in log_files.items():
         if path.exists():
@@ -3063,6 +3187,44 @@ def _job_verdict(desc: str, runs: list, now: datetime, max_gap: timedelta | None
     return job
 
 
+def _last_runs_mac_producer(now: datetime) -> dict:
+    """check_recent_runs on a Mac producer, which keeps only each job's last finished run.
+
+    So it says nothing of the runs before that one: STALE when there is no record or the
+    last run ended longer ago than the job's timer allows, FAIL when that run failed, WARN
+    when it was skipped on a re-auth sentinel.
+    """
+    try:
+        loaded = launchd_jobs()
+    except OSError:
+        loaded = {}  # SCHEDULED JOBS reports it; the records are judged all the same
+    jobs: dict[str, dict] = {}
+    for unit, desc in _mac_producer_units(loaded).items():
+        if unit in SYSTEMD_SERVICES:
+            continue
+        max_gap = JOB_MAX_GAP.get(unit, JOB_MAX_GAP_DEFAULT)
+        last = _last_run(unit, now)
+        status, said = "OK", ""
+        if last is None:
+            status, said = "STALE", "no record of a finished run"
+        else:
+            ended, code = last
+            ago = _wall(now) - _wall(ended)
+            if code == EXIT_SKIPPED_ON_SENTINEL:
+                status, said = "WARN", "last run skipped on a re-auth sentinel (exit 69)"
+            elif code != 0:
+                status, said = "FAIL", f"last run failed (exit {code}) {format_age(ago)} ago"
+            if ago > max_gap:
+                late = (
+                    f"last run ended {format_age(ago)} ago (its timer allows {format_age(max_gap)})"
+                )
+                status, said = "STALE", f"{said}; {late}" if said else late
+        jobs[unit] = {"desc": desc, "status": status, "said": said}
+    held = {job["status"] for job in jobs.values()}
+    worst = next((s for s in ("STALE", "FAIL", "WARN") if s in held), "OK")
+    return {"status": worst, "note": "", "jobs": jobs, "title": "LAST RUN OF EACH JOB"}
+
+
 def check_recent_runs(units: dict, now: datetime | None = None, run=None) -> dict:
     """Per scheduled job: the runs of the last 24 hours that failed or were skipped on a
     re-auth sentinel, and the longest stretch without a good run, against its timer.
@@ -3071,9 +3233,12 @@ def check_recent_runs(units: dict, now: datetime | None = None, run=None) -> dic
     job has recovered by report time. WARN when runs were skipped on a sentinel (exit 69)
     inside it. A failure the next run or a retry made good is counted, not an issue.
     Long-running services and jobs whose timer is off are not held to a gap.
+    A Mac producer has no journal: see _last_runs_mac_producer.
     """
     run = run or subprocess.run
     now = now or datetime.now(UTC)
+    if mac_producer():
+        return _last_runs_mac_producer(now)
     if IS_MACOS:
         return {"status": "N/A", "note": "the jobs run on the producer", "jobs": {}}
     since = now - RECENT_LOOKBACK
@@ -3120,6 +3285,8 @@ def check_recent_runs(units: dict, now: datetime | None = None, run=None) -> dic
 
 def recent_run_line(job: dict) -> str:
     """What a job's day comes to, for the report and its issue list."""
+    if "said" in job:
+        return job["said"]
     parts = []
     if job["max_gap"] is not None and job["status"] == "STALE":
         parts.append(
@@ -3151,13 +3318,14 @@ def check_wrapper_drift(repo_root: Path | None = None, bin_dir: Path | None = No
     a restore from the repo would have silently reverted live fixes.
 
     Flavour is chosen by platform, because the other flavour's scripts belong to
-    the other host and comparing them here would report permanent false drift.
+    the other host and comparing them here would report permanent false drift. A Mac
+    producer runs the systemd ones: the jobs are the same, only launchd starts them.
     A script that is archived but not deployed is not drift: not every host runs
     every job.
     """
     repo_root = repo_root or Path(__file__).resolve().parent.parent
     bin_dir = bin_dir or (Path.home() / ".local" / "bin")
-    flavour = "launchd" if sys.platform == "darwin" else "systemd"
+    flavour = "launchd" if IS_MACOS and not mac_producer() else "systemd"
     archive = repo_root / "scripts" / "wrappers" / flavour
 
     results: dict[str, dict] = {}
@@ -3464,7 +3632,7 @@ def build_report(checks, jobs, logs, sentinels, fix_actions, wrappers=None, auth
     # and recovered by 23:50 reads OK under SCHEDULED JOBS, which sees only the last run.
     if recent and recent.get("status") != "N/A":
         lines.append("")
-        lines.append("LAST 24 HOURS")
+        lines.append(recent.get("title", "LAST 24 HOURS"))
         lines.append("-" * 55)
         if recent.get("note"):
             lines.append(f"  {recent['note']}")
@@ -3969,9 +4137,9 @@ def main():
     db.close()
 
     jobs = check_jobs()
-    # Beside the units: sb-mcp reads "active" while it answers nothing. Not on a Mac,
+    # Beside the units: sb-mcp reads "active" while it answers nothing. Not on a Mac replica,
     # whose job list is launchd's and would take this line for a job that stayed.
-    if not IS_MACOS:
+    if not IS_MACOS or mac_producer():
         mcp = check_mcp_stats()
         if mcp["status"] != "N/A":
             jobs["mcp-stats"] = {

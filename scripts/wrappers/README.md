@@ -126,6 +126,36 @@ when that run reads mail through the Graph CLI (`SB_MAIL_BACKEND=auto` or `graph
 the Graph CLI answers `status`: the run goes on without its outlook-cli fallback and
 says so in its log. The jobs that still read through outlook-cli keep the skip.
 
+## Calendar shadow (`SB_CAL_BACKEND`)
+
+`calendar-sync` reads the calendar through outlook-cli. With `SB_CAL_BACKEND=shadow` it
+also asks the Graph CLI for the same window and events, compares the rows both would
+store, and writes one line per event to `data/calendar_backend_events.jsonl` (ids, field
+names and hashes, no content). The store gets outlook-cli's answer only, and a Graph
+failure never fails the run.
+
+| Variable | Meaning |
+| --- | --- |
+| `SB_CAL_BACKEND` | `outlook-cli` (default) or `shadow`. `graph` and `auto` do not exist yet: they log a warning and run as `outlook-cli` |
+| `GRAPH_CLI_PATH` | Absolute path of the Graph CLI |
+| `SB_CAL_SHADOW_BUDGET_SEC` | Most seconds the shadow may add to one run (default 120) |
+
+Not enabled anywhere by this repo. To enable it on the VPS, add a drop-in
+`~/.config/systemd/user/sb-calendar-sync.service.d/calendar-backend.conf`, then run
+`systemctl --user daemon-reload`. To go back, delete the file and reload.
+
+```ini
+[Service]
+Environment=SB_CAL_BACKEND=shadow
+Environment=GRAPH_CLI_PATH=<absolute path>
+```
+
+Read it with `./brain calendar-backend-report --since <enable time>`. The gate is 14 days
+with 0 mismatches. A field is compared only when both answers carry it, and the report
+counts the others as not comparable. Graph CLI 2.8.1 does not send the owner's response
+status, the created and modified times, or the change key. The sync skips unchanged events
+by their change key, so going live also needs that field.
+
 ## The Teams backend switch
 
 `SB_TEAMS_BACKEND` says who answers the Teams sync. `teams-cli`, the default, is

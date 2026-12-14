@@ -236,6 +236,25 @@ def cmd_mail_backend_report(args) -> int:
     return 0
 
 
+def cmd_calendar_backend_report(args) -> int:
+    """The calendar shadow's matches, mismatches by field and Graph errors from
+    data/calendar_backend_events.jsonl. Reads the file only."""
+    import json
+    from datetime import UTC, datetime
+
+    from src import config
+    from src.export.calendar_backend_report import render, summarise
+    from src.export.calendar_shadow import EVENTS_FILE
+
+    since = None
+    if args.since:
+        since = datetime.fromisoformat(args.since)
+        since = since if since.tzinfo else since.replace(tzinfo=UTC)
+    summary = summarise(args.path or config.DATA_ROOT / EVENTS_FILE, since)
+    print(json.dumps(summary, indent=2) if args.json else render(summary))
+    return 0
+
+
 def cmd_teams_backend_report(args) -> int:
     """The Teams shadow's matches, mismatches by field and Graph errors, from
     data/teams_backend_events.jsonl. Reads the file only."""
@@ -2050,6 +2069,7 @@ def cmd_stats(args):
 READ_ONLY_COMMANDS = frozenset(
     {
         "mail-backend-report",
+        "calendar-backend-report",
         "teams-backend-report",
         # The MCP tools read through the read-only connection; sharepoint_index's
         # refetch, the one that writes, refuses on a replica itself, as on the server.
@@ -2436,6 +2456,20 @@ def main():
     )
     parser_mbr.add_argument("--json", action="store_true", help="The summary as JSON")
     parser_mbr.set_defaults(func=cmd_mail_backend_report)
+
+    parser_cbr = subparsers.add_parser(
+        "calendar-backend-report",
+        help="Count the calendar shadow's matches, mismatches and Graph errors (reads only)",
+    )
+    parser_cbr.add_argument("--since", default=None, help="Only events from this ISO time")
+    parser_cbr.add_argument(
+        "--path",
+        type=Path,
+        default=None,
+        help="Events file (default: <data>/calendar_backend_events.jsonl)",
+    )
+    parser_cbr.add_argument("--json", action="store_true", help="The summary as JSON")
+    parser_cbr.set_defaults(func=cmd_calendar_backend_report)
 
     parser_tbr = subparsers.add_parser(
         "teams-backend-report",

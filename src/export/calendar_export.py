@@ -5,6 +5,7 @@ import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
+from src.export import calendar_shadow
 from src.export.outlook_cli import OutlookCliAuthRequired, run_outlook_cli
 
 logger = logging.getLogger(__name__)
@@ -152,8 +153,12 @@ def list_events(
     """
     calls = 0
     bound_reached = False
+    complete = True
+    began = datetime.now(UTC)
 
     def fail(window: str, reason: str) -> None:
+        nonlocal complete
+        complete = False
         logger.error(f"Could not list {window} completely: {reason}")
         if failures is not None:
             failures.append(f"{window}: {reason}")
@@ -215,6 +220,8 @@ def list_events(
     all_events: list[dict] = []
     for chunk_start, chunk_end in chunk_date_range(since, until):
         all_events = _merged(all_events, list_span(chunk_start, chunk_end))
+    if calendar_shadow.enabled():
+        calendar_shadow.compare_listing(since, until, all_events, complete, began)
     return all_events
 
 
@@ -235,12 +242,14 @@ def get_event_body(event_id: str) -> dict | None:
     """
     try:
         result = run_outlook_cli(["get-event", event_id, "--body", "html"])
-        return result
     except OutlookCliAuthRequired:
         raise
     except Exception as e:
         logger.error(f"Error fetching event body for {event_id}: {e}")
         return None
+    if calendar_shadow.enabled():
+        calendar_shadow.compare_event(event_id, result)
+    return result
 
 
 def _marked_time(when: dict) -> str | None:

@@ -429,6 +429,39 @@ def test_a_message_the_mailbox_no_longer_holds_is_marked_gone_and_not_retried(st
     assert mailbox.asked() == [MESSAGE]
 
 
+def _graph_error(reason: str) -> OutlookCliError:
+    """What the dispatcher raises when the Graph CLI alone serves: its exit 1 and its text."""
+    text = f"Graph API Error: Request to /me/messages/{MESSAGE}/attachments failed: {reason}"
+    return OutlookCliError(exit_code=1, stderr=text, retryable=False)
+
+
+def test_the_graph_clis_text_for_a_missing_message_means_gone_too(store, mailbox):
+    path, conn, root = store
+    att = _garbled(conn, root, _email(conn, MESSAGE), MESSAGE)
+    mailbox.errors[MESSAGE] = _graph_error(
+        "The specified object was not found in the store., The process failed to get the"
+        " correct properties."
+    )
+
+    stats = _run(path, root)
+
+    assert stats["gone"] == 1
+    assert rg.fetch_states(conn)[att]["state"] == "gone"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _graph_error("Id is malformed."),
+        _graph_error("Too many requests"),
+        OutlookCliError(1, 'Error: Mail folder not found: "Nope".', False),
+        OutlookCliError(127, "outlook-cli not found at /x", False),
+    ],
+)
+def test_other_graph_cli_failures_are_not_gone(error):
+    assert rg._not_found(error) is False
+
+
 def test_a_moved_message_is_asked_for_by_the_id_of_its_copy(store, mailbox):
     """A move to Archive gives a message a new id: the one its directory is named for answers
     404, and the alias the loader recorded finds it."""

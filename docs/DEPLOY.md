@@ -580,6 +580,23 @@ every subcommand.
 The Mac that holds a replica pulls it at :45 (section 5), pushes WhatsApp at :50 if
 it runs the bridge, and runs the weekly restore drill ([`RESTORE.md`](RESTORE.md)).
 
+### A Mac as the producer
+
+Every other Mac is taken for a replica, so a Mac that builds the store says so: set
+`BRAIN_ROLE=producer` in the environment its jobs start with (`sb-mcp.sh` sets its own
+`replica`). `scripts/deploy.sh` and `scripts/health_check.py` then expect:
+
+- Each `sb-*` job as a launchd **system** daemon labelled `<prefix>.<unit>`, for example
+  `com.example.sb-daily-sync`. `launchctl print system` lists them without root.
+- The wrappers of `scripts/wrappers/systemd/` in `~/.local/bin`, as copies or links. The
+  ones under `launchd/` belong to a replica.
+- `~/.local/state/jobctl/<unit>` holding `<exit code> <epoch>` of the job's last finished
+  run. launchd keeps no end time, so the script it starts around each job writes this.
+  A job with no such record is reported as a problem.
+- A sudoers rule that lets the user run `/bin/launchctl kickstart` (and `kickstart -k`) on
+  those labels, for `--fix` and for the server's restart after a deploy.
+- restic's `backup completed <time>` line in `/var/log/restic-backup.log`.
+
 ### Units: exit codes, retries and alerts
 
 Each unit runs its wrapper, and the wrapper's exit code is what systemd, the retry
@@ -884,7 +901,7 @@ pipeline itself. STALE in any of them fails the freshness ping, like any other S
 | Golden query | One keyword search and two semantic ones for a fixed phrase, through the store's own search functions: the semantic email search's mode (`search` with `search_type` semantic) and `recall`'s semantic provider, reported as `semantic` and `recall_semantic`. Any semantic status but `ok` (`keyword_seeded`, `unavailable`) is looked at again 20 s later: one that clears is a WARN, one that persists is STALE. WARN when the phrase finds nothing or no index exists. | `BRAIN_HEALTH_QUERY`, else `BRAIN_USER_ROLE`, else `BRAIN_USER_NAME` |
 | Attachment lag | The oldest attachment waiting for its text, and the oldest text waiting for a summary. WARN past a day. The MCP `stats` tool returns the same counts and ages. | |
 | Backups | The newest `brain-*.db` snapshot and the newest `brain-*.db.zst.enc` archive, STALE past 26 h; the last restore drill, WARN past 35 days ([`RESTORE.md`](RESTORE.md)). Not judged on a replica. | `BRAIN_BACKUP_DIR` (default `$BRAIN_DATA_DIR/backups`), `BRAIN_BACKUP_OFFSITE_DIR` (default its `offsite`), `BRAIN_RESTORE_DRILL_STAMP` |
-| Restic | The newest `backup completed <time>` line that `restic-backup.service` (a root system unit) wrote to the journal in the last 7 days, read with `journalctl -u` (the health check's user needs the `systemd-journal` or `adm` group). STALE past 36 h, or when there is none; WARN when the journal cannot be read. Not judged on a host without the unit. | |
+| Restic | The newest `backup completed <time>` line that `restic-backup.service` (a root system unit) wrote to the journal in the last 7 days, read with `journalctl -u` (the health check's user needs the `systemd-journal` or `adm` group). STALE past 36 h, or when there is none; WARN when the journal cannot be read. Not judged on a host without the unit. A Mac producer reads `/var/log/restic-backup.log` instead, STALE when it cannot. | |
 | Mail loss | Messages the export gave up fetching, and staging batches quarantined as unreadable. WARN on any quarantined batch, and on a message given up in the last week; the cursor files keep their give-ups for good, so older ones are reported, not warned on. | Read from `state/mail_loss.json` while it is under two days old, else counted from the cursor files |
 | Job runs | The `job_runs` ledger: runs (stage `run`) that failed in the last 24 h, by job and count, and runs still `running` 12 h after they started (a run killed by SIGKILL stays open for ever). WARN on either. Not judged on a store without the table. | |
 | News | STALE when the newest digest news-reader wrote more than 2 h 30 min ago is not in the store: the news run stages at :50 on even hours and loads in the same run, so a digest arrives within about 2 h 17 min. Also STALE when the newest upstream item is 12 h ahead of the newest ingested one, the old rule, which at 23:50 could only catch a pipeline dead since before noon. | `BRAIN_NEWS_DB` |
@@ -912,6 +929,10 @@ WARN and STALE lines are issues, so `--email-if-issues` mails them.
   not held to a gap. On 2026-10-20 every unit's last run had succeeded by 23:51 and the
   report read healthy; this section reads Teams 23 h 20 min without a good run and the
   hourly mail 7 h 34 min, both STALE.
+
+  On a Mac producer (section 6) the section is **LAST RUN OF EACH JOB**: only that run is
+  known. STALE when it ended longer ago than the same limits allow or left no record, FAIL
+  when it failed, WARN when it was skipped on a sentinel.
 
 The golden query loads the whole embedding index (1.78 GB on the reference producer
 in the legacy space, about 0.35 GB once rebuilt in this code's, section 12) into the
@@ -1317,11 +1338,14 @@ fails and exits non-zero, and logs to `~/.second-brain/logs/deploy.log`:
    behind the code (exit 3): the active `sb-*.timer`s are stopped, the running `sb-*`
    jobs are let finish (up to `SB_DEPLOY_WAIT_SECONDS`, 900 by default; past that the
    migration is held and the deploy fails), `python -m src.cli maint migrate` runs, and
-   the same timers start again whatever happened. Numbered migrations only: a **gated**
+   the same timers start again whatever happened. When the state of the jobs cannot be
+   read, the migration is held and the deploy fails. On a Mac launchd is asked, and no
+   timer is stopped: a job that starts meanwhile refuses the store, as below. Numbered
+   migrations only: a **gated**
    one is never applied here (`brain maint migrate --apply-gated --backup PATH`, after
    `--dry-run`, is the owner's step), and `--check` names the gated ones still waiting.
 4. `systemctl --user try-restart sb-mcp.service`, when the unit exists: the HTTP server
-   keeps serving the code it started with (section 9).
+   keeps serving the code it started with (section 9). On a Mac, `launchctl kickstart -k`.
 
 **Jobs do not migrate.** A job that opens a store the code is ahead of stops with
 `the store is at schema vN and the code at vM` and changes nothing

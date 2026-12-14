@@ -13,6 +13,9 @@
 #      migrations only: a gated one is the owner's step, after a backup and a dry run, and
 #      this script never passes --apply-gated. Jobs refuse a behind store meanwhile
 #      (src/store/schema.py ensure_schema), so none migrates it under the timers.
+#      On a Mac launchd is asked instead, and there are no timers to stop: a job that
+#      starts meanwhile refuses the store. On any host, when the state of the jobs cannot
+#      be read the migration is held and the deploy fails: no answer is not "idle".
 #   4. try-restart sb-mcp, which keeps serving the code it started with.
 #
 # Exits non-zero when a step failed, so the pull's hook counts the repo as failed.
@@ -29,6 +32,9 @@ WAIT_S="${SB_DEPLOY_WAIT_SECONDS:-900}"
 POLL_S="${SB_DEPLOY_POLL_SECONDS:-10}"
 # The always-on server is no job to wait for.
 LONG_RUNNING='^sb-mcp\.service$'
+LAUNCHCTL="${SB_DEPLOY_LAUNCHCTL:-/bin/launchctl}"
+ON_MAC=0
+[ "$(uname -s)" != Darwin ] || ON_MAC=1
 
 mkdir -p "$(dirname "$LOG")"
 say() {
@@ -69,9 +75,33 @@ for src in "$WRAPPERS"/*.sh; do
 done
 
 # 3. The schema.
+# "<pid> <label>" of every sb-* daemon launchd holds, pid 0 when it is not running.
+# Fails when launchd does not answer; prints nothing when it holds none.
+launchd_jobs() {
+  local out
+  out="$("$LAUNCHCTL" print system 2>/dev/null)" || return 1
+  awk '/^\tservices = \{/ {inside = 1; next}
+       inside && /^\t\}/ {exit}
+       inside && $3 ~ /\.sb-[A-Za-z0-9_-]+$/ {print $1, $3}' <<< "$out"
+}
+
+# The running jobs, one per line. Fails when the host cannot say, so that silence never
+# passes for "idle": a Mac that names no sb-* daemon at all is no producer we can read.
 running_jobs() {
-  systemctl --user list-units --type=service --state=active,activating,deactivating \
-    --plain --no-legend 'sb-*.service' 2>/dev/null | awk '{print $1}' | grep -Ev "$LONG_RUNNING"
+  local out
+  if [ "$ON_MAC" -eq 1 ]; then
+    out="$(launchd_jobs)" && [ -n "$out" ] || return 1
+    awk '$1 != "0" && $1 != "-" && $2 !~ /\.sb-mcp$/ {print $2}' <<< "$out"
+    return 0
+  fi
+  out="$(systemctl --user list-units --type=service --state=active,activating,deactivating \
+    --plain --no-legend 'sb-*.service' 2>/dev/null)" || return 1
+  awk '{print $1}' <<< "$out" | grep -Ev "$LONG_RUNNING" || true
+}
+
+hold_migration() {
+  say "FAILED: cannot read which sb-* jobs are running on this host, migration held"
+  exit 1
 }
 
 # The verdict is the first line on stdout; the CLI's own log lines go to stderr, kept
@@ -83,8 +113,12 @@ check_stderr="$(cat "$check_err")"
 rm -f "$check_err"
 say "schema: $(printf '%s\n' "$check_out" | head -1)"
 if [ "$check_rc" -eq 3 ]; then
-  timers="$(systemctl --user list-units --type=timer --state=active --plain --no-legend \
-    'sb-*.timer' 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+  timers=""
+  if [ "$ON_MAC" -eq 0 ]; then
+    timers="$(systemctl --user list-units --type=timer --state=active --plain --no-legend \
+      'sb-*.timer' 2>/dev/null)" || hold_migration
+    timers="$(awk '{print $1}' <<< "$timers" | tr '\n' ' ')"
+  fi
   restart_timers() {
     if [ -n "${timers// /}" ]; then
       # shellcheck disable=SC2086
@@ -98,12 +132,12 @@ if [ "$check_rc" -eq 3 ]; then
     say "timers stopped: $timers"
   fi
   waited=0
-  busy="$(running_jobs)"
+  busy="$(running_jobs)" || hold_migration
   while [ -n "$busy" ] && [ "$waited" -lt "$WAIT_S" ]; do
     sleep "$POLL_S"
     waited=$((waited + POLL_S))
     [ "$POLL_S" -gt 0 ] || waited=$((waited + 1))
-    busy="$(running_jobs)"
+    busy="$(running_jobs)" || hold_migration
   done
   if [ -n "$busy" ]; then
     say "FAILED: still running after ${WAIT_S}s, migration held: $(echo "$busy" | tr '\n' ' ')"
@@ -123,7 +157,16 @@ elif [ "$check_rc" -ne 0 ]; then
 fi
 
 # 4. The HTTP server.
-if [ -e "$HOME/.config/systemd/user/sb-mcp.service" ]; then
+if [ "$ON_MAC" -eq 1 ]; then
+  if jobs="$(launchd_jobs)"; then
+    server="$(awk '$2 ~ /\.sb-mcp$/ {print $2}' <<< "$jobs")"
+    # A system daemon: restarting it takes root, through a sudoers rule for this command.
+    [ -z "$server" ] || sudo -n "$LAUNCHCTL" kickstart -k "system/$server" || failed=1
+  else
+    say "FAILED: launchd does not answer, sb-mcp not restarted"
+    failed=1
+  fi
+elif [ -e "$HOME/.config/systemd/user/sb-mcp.service" ]; then
   systemctl --user try-restart sb-mcp.service || failed=1
 fi
 

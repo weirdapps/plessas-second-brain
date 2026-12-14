@@ -457,7 +457,8 @@ def test_an_unreadable_journal_is_a_warning_not_a_pass(hc):
     assert "journal" in r["note"]
 
 
-def test_the_view_is_not_taken_on_a_mac(hc, monkeypatch):
+def test_the_view_is_not_taken_on_a_mac_that_holds_a_copy(hc, monkeypatch):
+    monkeypatch.delenv("BRAIN_ROLE")
     monkeypatch.setattr(hc, "IS_MACOS", True)
 
     assert hc.check_recent_runs(UNITS, now=NOW, run=Journal())["status"] == "N/A"

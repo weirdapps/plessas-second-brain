@@ -25,6 +25,13 @@ HEALTH_CHECK_PATH = Path(__file__).parent.parent / "scripts" / "health_check.py"
 
 
 @pytest.fixture
+def no_role(monkeypatch):
+    """BRAIN_ROLE unset, as on a Mac that holds a copy (conftest declares the producer).
+    Ask for it before `hc`, which reads the role as it loads."""
+    monkeypatch.delenv("BRAIN_ROLE")
+
+
+@pytest.fixture
 def hc():
     """Load scripts/health_check.py as a module (it has no package __init__)."""
     spec = importlib.util.spec_from_file_location("health_check", HEALTH_CHECK_PATH)
@@ -51,7 +58,7 @@ def test_systemctl_bin_absolute_even_without_bin_in_path(hc, monkeypatch):
     assert os.path.exists(path), f"systemctl not found at {path!r}"
 
 
-def test_check_jobs_covers_all_logical_jobs_without_filenotfound(hc, monkeypatch):
+def test_check_jobs_covers_all_logical_jobs_without_filenotfound(no_role, hc, monkeypatch):
     """End-to-end regression on the active platform: every logical job is
     reported with a status, and none degrades to the bare-binary
     FileNotFoundError — even with /bin stripped from PATH."""
@@ -95,7 +102,7 @@ def test_age_handles_utc_and_naive(hc):
     assert hc._age(None) is None
 
 
-def test_loader_job_matches_platform(hc):
+def test_loader_job_matches_platform(no_role, hc):
     """The stale-data backstop must target the right loader identifier per OS."""
     if sys.platform == "darwin":
         assert hc.IS_MACOS is True
@@ -2516,7 +2523,7 @@ def test_report_stays_quiet_for_healthy_and_migrated_jobs(hc):
     assert [i for i in issues if i.startswith("Job ")] == []
 
 
-def test_wrapper_drift_detects_a_repo_copy_behind_the_deployed_one(hc, tmp_path):
+def test_wrapper_drift_detects_a_repo_copy_behind_the_deployed_one(no_role, hc, tmp_path):
     """CI syntax-checks scripts/wrappers/, but production runs ~/.local/bin, so
     the archive drifted both ways unnoticed: a committed fix sat undeployed for
     nine days, and the deployed db-pull carried 33 lines of hardening the

@@ -23,6 +23,7 @@ def hc():
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.IS_MACOS = False  # systemd's path wherever the tests run
     return module
 
 

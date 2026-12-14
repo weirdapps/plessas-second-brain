@@ -38,6 +38,7 @@ def host(tmp_path):
     _stub(
         bindir / "systemctl",
         f"""echo "systemctl $*" >> {log}
+case "$*" in *"${{SYSTEMCTL_FAILS_ON:-no such call}}"*) exit 1 ;; esac
 case "$*" in
   *list-units*timer*) printf 'sb-sync.timer loaded active waiting x\\nsb-teams-sync.timer loaded active waiting x\\n' ;;
   *list-units*service*)
@@ -48,6 +49,25 @@ case "$*" in
     printf 'sb-mcp.service loaded active running x\\n' ;;
 esac
 exit 0
+""",
+    )
+    # The host the script sees, whatever runs the tests, and launchd's side of a Mac.
+    _stub(bindir / "uname", 'echo "${UNAME:-Linux}"\n')
+    _stub(bindir / "sudo", f'echo "sudo $*" >> {log}; exit ${{SUDO_RC:-0}}\n')
+    _stub(
+        bindir / "launchctl",
+        f"""echo "launchctl $*" >> {log}
+[ -n "${{LAUNCHD_RC:-}}" ] && exit "$LAUNCHD_RC"
+pid=0
+if [ -n "${{BUSY_FILE:-}}" ] && [ -f "$BUSY_FILE" ]; then rm -f "$BUSY_FILE"; pid=812; fi
+[ -n "${{ALWAYS_BUSY:-}}" ] && pid=812
+printf 'system = {{\\n\\tservices = {{\\n'
+printf '\\t\\t     100      - \\tcom.example.other\\n'
+if [ -z "${{NO_JOBS:-}}" ]; then
+  printf '\\t\\t%8s      0 \\tcom.example.sb-teams-sync\\n' "$pid"
+  printf '\\t\\t     900      - \\tcom.example.sb-mcp\\n'
+fi
+printf '\\t}}\\n\\tdisabled services = {{\\n\\t\\t"com.example.sb-old" => disabled\\n\\t}}\\n}}\\n'
 """,
     )
     # The venv's python: `-m src.cli maint migrate --check` answers CHECK_RC.
@@ -68,6 +88,7 @@ exit 0
     env = {
         "HOME": str(home),
         "PATH": f"{bindir}:/usr/bin:/bin",
+        "SB_DEPLOY_LAUNCHCTL": str(bindir / "launchctl"),
         "SB_DEPLOY_POLL_SECONDS": "0",
         "SB_DEPLOY_WAIT_SECONDS": "2",
     }
@@ -198,3 +219,66 @@ def test_a_failed_check_logs_its_stderr(host):
     assert proc.returncode != 0
     log = (host["home"] / ".second-brain" / "logs" / "deploy.log").read_text()
     assert "exited 1" in log and "INFO no systemd unit" in log
+
+
+def _migrated(calls):
+    return any(
+        c.startswith("python") and "maint migrate" in c and "--check" not in c for c in calls
+    )
+
+
+@pytest.mark.parametrize("unread", ["--type=service", "--type=timer"])
+def test_a_systemd_that_does_not_answer_holds_the_migration(host, unread):
+    """An empty answer from a failed systemctl used to read as "nothing is running"."""
+    proc, calls = _run(host, CHECK_RC="3", SYSTEMCTL_FAILS_ON=unread)
+    assert proc.returncode != 0
+    assert not _migrated(calls)
+    assert "migration held" in proc.stdout
+
+
+def test_a_host_with_no_systemctl_holds_the_migration(host):
+    (host["tmp"] / "stubs" / "systemctl").write_text("#!/bin/bash\nexit 127\n")
+    proc, calls = _run(host, CHECK_RC="3")
+    assert proc.returncode != 0
+    assert not _migrated(calls)
+
+
+def test_a_mac_producer_asks_launchd_and_waits_for_the_running_job(host):
+    busy = host["tmp"] / "busy"
+    busy.write_text("1")
+    proc, calls = _run(host, UNAME="Darwin", CHECK_RC="3", BUSY_FILE=str(busy))
+    assert proc.returncode == 0, proc.stdout
+    reads = [i for i, c in enumerate(calls) if c == "launchctl print system"]
+    migrate = calls.index("python -m src.cli maint migrate")
+    assert len([i for i in reads if i < migrate]) >= 2
+    assert not any(c.startswith("systemctl") for c in calls)
+    assert calls[-1].startswith("sudo -n ")
+    assert calls[-1].endswith("launchctl kickstart -k system/com.example.sb-mcp")
+
+
+def test_a_mac_job_that_does_not_finish_holds_the_migration(host):
+    proc, calls = _run(host, UNAME="Darwin", CHECK_RC="3", ALWAYS_BUSY="1")
+    assert proc.returncode != 0
+    assert not _migrated(calls)
+    (held,) = [ln for ln in proc.stdout.splitlines() if "migration held" in ln]
+    assert "com.example.sb-teams-sync" in held and "sb-mcp" not in held
+
+
+@pytest.mark.parametrize("blind", [{"LAUNCHD_RC": "1"}, {"NO_JOBS": "1"}])
+def test_a_mac_whose_jobs_cannot_be_read_holds_the_migration(host, blind):
+    """No answer, and an answer that names no sb-* job at all, are not "idle"."""
+    proc, calls = _run(host, UNAME="Darwin", CHECK_RC="3", **blind)
+    assert proc.returncode != 0
+    assert not _migrated(calls)
+    assert "migration held" in proc.stdout
+
+
+def test_a_mac_server_that_does_not_restart_fails_the_deploy(host):
+    proc, _ = _run(host, UNAME="Darwin", SUDO_RC="1")
+    assert proc.returncode != 0
+
+
+def test_a_mac_with_no_jobs_and_a_current_store_still_deploys(host):
+    proc, calls = _run(host, UNAME="Darwin", NO_JOBS="1")
+    assert proc.returncode == 0, proc.stdout
+    assert not any(c.startswith("sudo") for c in calls)

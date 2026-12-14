@@ -226,12 +226,16 @@ channels (`SB_TEAMS_SHADOW_UNITS`). Each run reads the Graph CLI's own
 ```
 
 The gate to the next stage is 14 days without a mismatch. The report lists apart, as
-known differences, what the Graph CLI cannot give, such as the content of a call record;
-the next stage needs a decision on each. Quoted and forwarded text, the names and addresses of
+known differences, what the Graph CLI cannot give, such as the content of a call record or
+a sender's name it leaves blank beside the right id (`sender_name_blank_on_graph`); the next
+stage needs a decision on each. Quoted and forwarded text, the names and addresses of
 files, and the times of edits (to the minute) and deletes are compared, which needs Graph CLI
 2.12.0: an older one shows them as mismatches. The events file,
 `data/teams_backend_events.jsonl`, holds ids, counts, field names and hashes, no text and no
 name.
+
+A channel is compared on the 20 threads teams-cli gives, against 50 of the Graph CLI's,
+whose order is not quite the same. A thread that is not among the 50 is a mismatch.
 
 Not compared: `raw_json` (its shape differs by design), reactions, MRI resolution and the
 directory lookup.

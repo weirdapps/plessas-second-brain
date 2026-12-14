@@ -142,6 +142,7 @@ from src.pipeline.teams_sync import (  # noqa: E402
     TEAMS_EXTRACT_DEADLINE_S,
     TEAMS_MRI_OBSERVED_S,
     TEAMS_PULL_DEADLINE_S,
+    TEAMS_SHADOW_BUDGET_S,
     TEAMS_UNIT_TIMEOUT_S,
 )
 
@@ -154,6 +155,7 @@ def _worst_case_teams_run_s() -> float:
         + TEAMS_MRI_OBSERVED_S
         + TEAMS_EXTRACT_DEADLINE_S
         + TEAMS_EMBED_OBSERVED_S
+        + TEAMS_SHADOW_BUDGET_S
     )
 
 

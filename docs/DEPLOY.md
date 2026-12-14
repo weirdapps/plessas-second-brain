@@ -593,6 +593,11 @@ Every other Mac is taken for a replica, so a Mac that builds the store says so: 
 - `~/.local/state/jobctl/<unit>` holding `<exit code> <epoch>` of the job's last finished
   run. launchd keeps no end time, so the script it starts around each job writes this.
   A job with no such record is reported as a problem.
+- `LAUNCHD_JOB_NAME` (`sb-daily-sync`), `LAUNCHD_JOB_START` (epoch seconds) and
+  `LAUNCHD_JOB_TIMEOUT` (seconds) in each job's environment, exported by that same script
+  at each attempt. systemd answers these three on Linux. They set the model-call deadline,
+  the daily sync's longer extraction budget and its nightly entity seeding. Without them
+  the name is read from launchd's `XPC_SERVICE_NAME`, and a job with neither logs a warning.
 - A sudoers rule that lets the user run `/bin/launchctl kickstart` (and `kickstart -k`) on
   those labels, for `--fix` and for the server's restart after a deploy.
 - restic's `backup completed <time>` line in `/var/log/restic-backup.log`.

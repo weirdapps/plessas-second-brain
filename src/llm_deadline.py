@@ -49,11 +49,13 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
+from src.config import declared_role
 from src.llm_policy import MAX_ATTEMPTS, ROW_CAPS, backoff
 
 # Effective TimeoutStartSec of each scheduled second-brain unit, read live from the VPS
@@ -155,6 +157,11 @@ def _detect_systemd_unit(cgroup_path: Path = _CGROUP_PATH) -> str | None:
     bash -> bash -> child. It needs no unit-file change, no new CLI argument and no
     wrapper edit.
 
+    A Mac has no cgroup. On one that builds the store the script launchd starts around
+    each job exports LAUNCHD_JOB_NAME; failing that, launchd sets XPC_SERVICE_NAME to the
+    job's label, "<prefix>.<unit>". Read only when the cgroup names no unit, and held to
+    the same table.
+
     Returns None wherever the answer is not certain: no ``/proc`` (every developer Mac),
     or no segment matching a known unit (CI, and a hand-run over SSH, which sits in a
     ``session-N.scope``). Membership in ``_UNIT_TIMEOUT_SECONDS`` is what rejects that
@@ -164,7 +171,7 @@ def _detect_systemd_unit(cgroup_path: Path = _CGROUP_PATH) -> str | None:
     try:
         raw = cgroup_path.read_text()
     except OSError:
-        return None
+        raw = ""
     # cgroup v2 writes a single "0::<path>" line; v1 writes several
     # "N:controller:<path>" lines. Scanning every segment of every line, innermost
     # first, covers both without branching on the version.
@@ -179,6 +186,10 @@ def _detect_systemd_unit(cgroup_path: Path = _CGROUP_PATH) -> str | None:
                 # what rejects the enclosing user@1000.service slice.
                 if unit in _UNIT_TIMEOUT_SECONDS:
                     return unit
+    label = os.environ.get("XPC_SERVICE_NAME", "")
+    for unit in (os.environ.get("LAUNCHD_JOB_NAME", ""), label.rpartition(".")[2]):
+        if unit in _UNIT_TIMEOUT_SECONDS:
+            return unit
     return None
 
 
@@ -334,6 +345,21 @@ def _query_systemd_unit(unit: str) -> _UnitFacts:
         return _NO_UNIT_FACTS
 
 
+def _launchd_job_facts() -> _UnitFacts:
+    """The same two facts as the script around a launchd job exports them, which stops the
+    job itself: launchd has no time limit. An unusable value is None."""
+
+    def positive(name: str) -> int | None:
+        value = os.environ.get(name, "")
+        return int(value) if value.isdecimal() and int(value) > 0 else None
+
+    start = positive("LAUNCHD_JOB_START")
+    return _UnitFacts(
+        positive("LAUNCHD_JOB_TIMEOUT"),
+        None if start is None else float(start),
+    )
+
+
 def _deadline_reserve_seconds(max_call_seconds: float) -> float:
     """Seconds held back from a unit's TimeoutStartSec. 210s on today's config.
 
@@ -481,6 +507,16 @@ def install_llm_deadline(
     """
     logger = logging.getLogger(__name__)
 
+    if unit is None and sys.platform == "darwin" and declared_role() == "producer":
+        # Every scheduled job here should have a name. Without one nothing fails: the job
+        # only runs on the wrong budget and skips its nightly steps, so it is said aloud.
+        logger.warning(
+            "BRAIN_ROLE=producer on a Mac, but neither LAUNCHD_JOB_NAME nor "
+            "XPC_SERVICE_NAME names a known job: no model-call deadline, the hourly "
+            "extraction budget, and no nightly entity seeding in this run."
+        )
+        return None
+
     if unit is None:
         logger.info(
             "no systemd unit for this process; leaving PTS_LLM_DEADLINE unset "
@@ -496,7 +532,10 @@ def install_llm_deadline(
     effective_timeout: float | None = table_timeout
     unit_start: float | None = None
     if table_timeout is not None:
-        facts = _query_systemd_unit(unit)
+        if os.environ.get("LAUNCHD_JOB_NAME") == unit:
+            facts = _launchd_job_facts()
+        else:
+            facts = _query_systemd_unit(unit)
         unit_start = facts.start_time
         if facts.timeout_seconds is not None and facts.timeout_seconds != table_timeout:
             effective_timeout = min(table_timeout, facts.timeout_seconds)

@@ -470,10 +470,12 @@ def load_single_email(conn: sqlite3.Connection, metadata: dict, extraction: dict
 
     # Forward hook: Stage 1 image classification for inline images
     try:
+        from src.config import ATTACHMENTS_DIR
         from src.extract.image_pipeline import (
             compute_position_in_body,
             process_single_image,
         )
+        from src.store.file_hashes import locate_file
 
         image_attachments = conn.execute(
             """SELECT id, file_path, filename, message_id
@@ -483,8 +485,8 @@ def load_single_email(conn: sqlite3.Connection, metadata: dict, extraction: dict
         ).fetchall()
 
         for att in image_attachments:
-            img_path = Path(att[1]) if att[1] else None
-            if img_path and img_path.exists():
+            img_path = locate_file(att[1], ATTACHMENTS_DIR)
+            if img_path:
                 position = compute_position_in_body(metadata.get("content"), att[2])
                 process_single_image(
                     conn=conn,

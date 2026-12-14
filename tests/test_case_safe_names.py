@@ -26,6 +26,7 @@ from src.store import case_safe_names as csn
 from src.store import retention
 from src.store.file_hashes import locate_file
 from src.store.file_sweep import PENDING_TEXT, classify_files
+from src.store.loader import load_extractions
 from src.store.schema import create_database
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -411,10 +412,6 @@ def test_different_content_under_the_new_name_stops_that_item_alone(
     new = home / "attachments" / safe_name(UPPER)
     new.mkdir()
     (new / "a.pdf").write_bytes(b"other")
-    _extraction(home, UPPER, "first")
-    (home / "extracted" / f"{safe_name(UPPER)}.json").write_text(
-        json.dumps({"message_id": UPPER, "summary": "second"})
-    )
     _file(home, OTHER)
     paths = [_path(conn, r) for r in (row, free)]
 
@@ -424,8 +421,6 @@ def test_different_content_under_the_new_name_stops_that_item_alone(
     assert [_path(conn, r) for r in (row, free)] == paths
     assert [Path(p).read_bytes() for p in paths] == [b"old", b"b"]
     assert (new / "a.pdf").read_bytes() == b"other"
-    assert read_extraction(home / "extracted", UPPER)["summary"] == "second"
-    assert (home / "extracted" / f"{UPPER}.json").is_file()
     assert (home / "attachments" / safe_name(OTHER)).is_dir()  # the others went on
 
 
@@ -529,3 +524,74 @@ def test_an_interrupted_rename_within_a_directory_is_repaired(home, conn, monkey
 
     for name, row in pair.items():
         assert Path(_path(conn, row)).read_bytes() == name.encode()
+
+
+# --- an extraction a later one replaced ---------------------------------------------------------
+
+
+def _summaries(directory):
+    return {p.name: json.loads(p.read_text())["summary"] for p in directory.glob("*.json")}
+
+
+def _extracted_twice(home, old="first"):
+    path = _extraction(home, UPPER, old)
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    _extraction(home, safe_name(UPPER), "second")
+
+
+def test_a_superseded_extraction_is_set_aside(home, conn, monkeypatch, capsys):
+    _extracted_twice(home)
+
+    assert _cli(monkeypatch, home) == 0
+    assert "set aside in superseded/: 1" in capsys.readouterr().out
+    assert not (home / "extracted" / "superseded").exists()  # a dry run
+
+    assert _cli(monkeypatch, home, "--apply") == 0
+    out = capsys.readouterr().out
+    assert "set aside in superseded/: 1" in out
+    assert "conflicts, left as they were: 0" in out
+    assert _summaries(home / "extracted") == {f"{safe_name(UPPER)}.json": "second"}
+    aside = {f"{safe_name(UPPER)}.json": "first"}
+    assert _summaries(home / "extracted" / "superseded") == aside
+
+    assert _cli(monkeypatch, home, "--apply") == 0
+    assert "set aside in superseded/: 0" in capsys.readouterr().out
+    assert _summaries(home / "extracted" / "superseded") == aside
+    assert _cli(monkeypatch, home, "--verify") == 0
+
+
+def test_set_aside_twice_keeps_both_and_overwrites_neither(home, conn):
+    """The old file is back (a restored tree) after one was set aside."""
+    for old in ("first", "first", "third", "third"):
+        _extracted_twice(home, old)
+        assert csn.migrate(conn, home, apply=True)["files_set_aside"] == 1
+    kept = {
+        f"{safe_name(UPPER)}.json": "first",
+        f"{safe_name(UPPER)}.1700000000.json": "third",
+    }
+    assert _summaries(home / "extracted" / "superseded") == kept
+
+    # Both names hold other content: it stays, and is reported.
+    _extracted_twice(home, "fourth")
+    stats = csn.migrate(conn, home, apply=True)
+
+    assert stats["conflicts"] == [str(home / "extracted" / f"{UPPER}.json")]
+    assert _summaries(home / "extracted" / "superseded") == kept
+    assert _summaries(home / "extracted")[f"{UPPER}.json"] == "fourth"
+
+
+def test_the_loader_reads_nothing_set_aside(home, conn):
+    """Nothing lists extracted/: an extraction is asked for by its email's id."""
+    (home / "extracted" / "superseded").mkdir()
+    _extraction(home, f"superseded/{safe_name(UPPER)}", "first")
+    _extraction(home, OTHER, "other")
+    (home / "staging").mkdir()
+    emails = [
+        {"message_id": m, "subject": m, "date_received": "2026-08-01T10:00:00Z", "content": "c"}
+        for m in (UPPER, OTHER)
+    ]
+    (home / "staging" / "batch-1.json").write_text(json.dumps({"emails": emails}))
+
+    load_extractions(str(home / "brain.db"), str(home / "extracted"), str(home / "staging"))
+
+    assert conn.execute("SELECT message_id, summary FROM emails").fetchall() == [(OTHER, "other")]

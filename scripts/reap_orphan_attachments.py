@@ -39,7 +39,7 @@ from src.config import ATTACHMENTS_DIR, DEFAULT_DB, is_replica, replica_refusal 
 from src.export.outlook_attachments import ORPHAN_GRACE_DAYS, is_abandoned_orphan  # noqa: E402
 from src.extract.attachment_pipeline import ingest_document  # noqa: E402
 from src.message_names import message_id_of  # noqa: E402
-from src.store.file_hashes import sha256_of_file  # noqa: E402
+from src.store.file_hashes import locate_file, sha256_of_file  # noqa: E402
 from src.store.file_sweep import FULLY_HELD_SQL, load_policy  # noqa: E402
 from src.store.schema import get_connection  # noqa: E402
 
@@ -125,18 +125,16 @@ def _survey(
         conn.close()
 
 
-def _another_copy(path: str | None, f: Path) -> bool:
-    """Whether `path` is a file on disk other than `f` itself."""
-    if not path:
-        return False
-    other = Path(path)
+def _another_copy(path: str | None, f: Path, root: Path) -> Path | None:
+    """The file a recorded `path` leads to (locate_file), unless it is `f` itself."""
+    other = locate_file(path, root) if path else None
     try:
-        return other.is_file() and not os.path.samefile(other, f)
+        return other if other and not os.path.samefile(other, f) else None
     except OSError:
-        return False
+        return None
 
 
-def _is_stored(f: Path, hashes: set[str], twins: dict[str, list[str]]) -> bool:
+def _is_stored(f: Path, hashes: set[str], twins: dict[str, list[str]], root: Path) -> bool:
     """Whether the store holds these bytes: their content, or a registered copy on disk.
 
     A registered copy whose content is not held stays (the sweep keeps it), so the bytes are
@@ -145,7 +143,7 @@ def _is_stored(f: Path, hashes: set[str], twins: dict[str, list[str]]) -> bool:
     if not hashes and not twins:
         return False
     sha = sha256_of_file(f)
-    return sha in hashes or any(_another_copy(p, f) for p in twins.get(sha, []))
+    return sha in hashes or any(_another_copy(p, f, root) for p in twins.get(sha, []))
 
 
 def _is_duplicate(
@@ -154,6 +152,7 @@ def _is_duplicate(
     known: dict[tuple[str, int], list[str]],
     hashes: set[str],
     twins: dict[str, list[str]],
+    root: Path,
 ) -> bool:
     """Whether these bytes are already stored.
 
@@ -163,10 +162,11 @@ def _is_duplicate(
     enough (402 registered (filename, size) groups on the VPS hold more than one distinct
     content), and a row whose copy has vanished proves nothing.
     """
-    if _is_stored(f, hashes, twins):
+    if _is_stored(f, hashes, twins, root):
         return True
     return any(
-        Path(p).exists() and filecmp.cmp(f, p, shallow=False) for p in known.get((f.name, size), [])
+        (copy := _another_copy(p, f, root)) and filecmp.cmp(f, copy, shallow=False)
+        for p in known.get((f.name, size), [])
     )
 
 
@@ -185,7 +185,7 @@ def _reap_one_dir(
         if f.is_dir():
             continue
         size = f.stat().st_size
-        if _is_duplicate(f, size, known, hashes, twins):
+        if _is_duplicate(f, size, known, hashes, twins, msg_dir.parent):
             if adopt_only:
                 continue
             stats["deleted"] += 1
@@ -217,14 +217,15 @@ def _reap_one_dir(
         # not consumed, it was registered, and unlinking it now would delete the
         # copy the row points at.
         settled = outcome.get("file_path")
-        if settled and Path(settled).exists() and os.path.samefile(settled, f):
+        held = locate_file(settled, msg_dir.parent) if settled else None
+        if held and os.path.samefile(held, f):
             continue
         # The original goes only once a copy of its bytes lies on disk. "Already
         # ingested" can name a copy that is not there: a text-only document of the
         # same bytes ("text:..."), or one whose file is gone. Unlinked then, the
         # bytes were nowhere, and lost for good when that document's content is
         # not held either.
-        if not _another_copy(settled, f):
+        if not held:
             stats["originals_kept"] += 1
             continue
         f.unlink()
@@ -256,7 +257,7 @@ def _reap_strays(
         st = f.stat()
         if st.st_mtime > cutoff or (only_newer_than is not None and st.st_mtime < only_newer_than):
             continue
-        if _is_stored(f, hashes, twins):
+        if _is_stored(f, hashes, twins, msg_dir.parent):
             stats["strays_deleted"] += 1
             stats["bytes_freed"] += st.st_size
             if apply:

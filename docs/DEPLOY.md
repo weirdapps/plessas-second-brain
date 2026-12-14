@@ -1915,17 +1915,19 @@ takes both names, so it can run at any time after the code is there, on the host
 tree, before the copy:
 
 1. `python -m src.cli maint case-safe-names` counts and changes nothing: what it would rename,
-   the recorded paths it would update, the conflicts, the files of one directory it would tell
-   apart, the names that collide now by top-level directory, and how many attachment rows find
-   their file. Keep the output.
+   the superseded extractions it would set aside, the recorded paths it would update, the
+   conflicts, the files of one directory it would tell apart, the names that collide now by
+   top-level directory, and how many attachment rows find their file. Keep the output.
 2. Stop every `sb-*` timer and let the running units finish. `--apply` holds
    `state/sync.lock` and exits 1 when a sync has it, but the exports, the nightly passes and
    the sweep take no lock.
 3. `python -m src.cli maint case-safe-names --apply`. It commits an item's rows, then renames
    it, so a run that was stopped is finished by running it again; do that before the timers
-   start. It deletes nothing and overwrites nothing with other content. Exit 1 means a conflict
-   (the new name exists with other content; that item is left as it was), a rename that failed, a
-   row that lost its file, or a name still unsafe; each is printed.
+   start. It deletes nothing and overwrites nothing with other content. An extraction that a
+   later one replaced (both names exist, with other content) goes to `extracted/superseded/`,
+   which nothing reads. Exit 1 means a conflict (an attachment directory whose new name holds
+   other content; it is left as it was), a rename that failed, a row that lost its file, or a
+   name still unsafe; each is printed.
 4. `python -m src.cli maint case-safe-names --verify` exits 0 when no two names in one directory,
    anywhere under the data home, are equal once case is folded, and no name or recorded path
    holds a bare id. It walks the whole tree, the directories this command does not rename
@@ -1934,8 +1936,8 @@ tree, before the copy:
 
 `attachments.file_path` stays absolute: only the directory's name in it changes. A row recorded
 under another root is found by `locate_file`, which takes the directory and name under this
-host's root. Phase 1 (`process-attachments`) and the image pass open the recorded path as it is,
-so on a new host the data home must also answer at the old one's path, or the rows be rewritten.
+host's root when nothing lies at the recorded path. Every reader of a row's file goes through
+it, or matches by directory and name, so a new host may keep the data home at another path.
 
 ### Schema notes
 

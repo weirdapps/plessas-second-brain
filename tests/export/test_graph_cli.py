@@ -18,6 +18,7 @@ from src.export.graph_cli import (
     GraphCliUnsupported,
     translate,
 )
+from tests.patching import unset_env
 
 
 def _proc(payload, returncode=0, stderr=""):
@@ -76,12 +77,73 @@ def test_every_call_runs_with_tz_utc(mock_run):
     assert mock_run.call_args.kwargs["env"]["TZ"] == "UTC"
 
 
+def _row(name, size=10, inline="no", content_type="image/png", cid=""):
+    return {
+        "id": f"att-{name}-{size}-{inline}",
+        "name": name,
+        "contentType": content_type,
+        "size": size,
+        "inline": inline,
+        "contentId": cid,
+    }
+
+
+def _serve(rows, message=None):
+    def fake(cmd, **kw):
+        if cmd[1:4] == ["mail", "attachments", "list"]:
+            return _proc({"data": rows})
+        assert cmd[1:3] == ["mail", "read"]
+        return _proc({"data": message or _full(cmd[3])})
+
+    return fake
+
+
+@pytest.mark.parametrize("value", [None, "", "0"])
 @patch("src.export.graph_cli._spawn")
-def test_get_mail_body_none_is_refused_because_it_means_the_attachment_list(mock_run):
-    # outlook-cli's get-mail embeds the attachment list; the Graph read does not,
-    # and an empty list would read as "no attachments".
+def test_get_mail_body_none_is_refused_unless_switched_on(mock_run, monkeypatch, value):
+    # No shadow has compared this read, so outlook-cli keeps answering it by default.
+    unset_env(monkeypatch, "SB_GRAPH_ATTACH_LIST")
+    if value is not None:
+        monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", value)
     with pytest.raises(GraphCliUnsupported):
         translate(["get-mail", "AAMk1", "--body", "none"])
+    mock_run.assert_not_called()
+
+
+@patch("src.export.graph_cli._spawn")
+def test_get_mail_body_none_embeds_the_attachment_list_and_no_body(mock_run, monkeypatch):
+    monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", "1")
+    mock_run.side_effect = _serve([_row("a.png", 12, "yes", cid="c1"), _row("b.bin")])
+    msg = translate(["get-mail", "AAMk1", "--body", "none"])
+    assert msg["Id"] == "AAMk1" and "Body" not in msg
+    assert msg["Attachments"][0] == {
+        "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+        "Id": "att-a.png-12-yes",
+        "Name": "a.png",
+        "ContentType": "image/png",
+        "Size": 12,
+        "IsInline": True,
+        "ContentId": "c1",
+    }
+    assert msg["Attachments"][1]["IsInline"] is False
+    # The cached read keeps its body for a later get-mail.
+    assert translate(["get-mail", "AAMk1", "--body", "html"])["Body"]["Content"]
+
+
+@patch("src.export.graph_cli._spawn")
+def test_get_mail_body_none_is_refused_when_a_row_may_not_be_a_file(mock_run, monkeypatch):
+    monkeypatch.setenv("SB_GRAPH_ATTACH_LIST", "1")
+    # The listing names no attachment type. An embedded message comes with no content
+    # type, and so may a cloud link: guessing would lose the link.
+    mock_run.side_effect = _serve([_row("a.png"), _row("item", content_type=None)])
+    with pytest.raises(GraphCliUnsupported):
+        translate(["get-mail", "AAMk1", "--body", "none"])
+
+
+@patch("src.export.graph_cli._spawn")
+def test_get_mail_body_text_is_still_refused(mock_run):
+    with pytest.raises(GraphCliUnsupported):
+        translate(["get-mail", "AAMk1", "--body", "text"])
     mock_run.assert_not_called()
 
 
@@ -266,6 +328,53 @@ def test_download_skips_inline_unless_asked_and_reports_bytes_on_disk(mock_run, 
     assert res["skipped"] == [{"name": "logo.png", "reason": "inline"}]
     dl = [c for c in _calls(mock_run) if "download" in c][0]
     assert "--force" in dl
+
+
+def _download(mock_run, out, listed, saved):
+    """Run a download without --include-inline; the files left on disk."""
+
+    def fake(cmd, **kw):
+        if cmd[1:4] == ["mail", "attachments", "list"]:
+            return _proc({"data": listed})
+        rows = []
+        for name, on_disk, size in saved:
+            (out / on_disk).write_bytes(b"x")
+            rows.append({"name": name, "path": str(out / on_disk), "size": size})
+        return _proc({"data": {"saved": rows, "skipped": []}})
+
+    mock_run.side_effect = fake
+    translate(["download-attachments", "m1", "--out", str(out)])
+    return sorted(p.name for p in out.iterdir())
+
+
+@patch("src.export.graph_cli._spawn")
+def test_an_inline_image_sharing_a_real_attachments_name_is_told_apart_by_size(mock_run, tmp_path):
+    listed = [_row("x.png", 10, "yes"), _row("x.png", 99, "no")]
+    saved = [("x.png", "x.png", 10), ("x.png", "x (2).png", 99)]
+    assert _download(mock_run, tmp_path, listed, saved) == ["x (2).png"]
+
+
+@patch("src.export.graph_cli._spawn")
+def test_same_name_and_size_are_told_apart_by_order(mock_run, tmp_path):
+    listed = [_row("x.png", 10, "no"), _row("x.png", 10, "yes")]
+    saved = [("x.png", "x.png", 10), ("x.png", "x (2).png", 10)]
+    assert _download(mock_run, tmp_path, listed, saved) == ["x.png"]
+
+
+def test_a_saved_row_that_carries_its_id_or_inline_flag_is_taken_at_its_word():
+    # Keys a newer Graph CLI may add: used when there, whatever the order says.
+    listed = [{**_row("x.png", 10, "yes"), "id": "i"}, {**_row("x.png", 10), "id": "r"}]
+    by_id = [{"name": "x.png", "size": 10, "id": i} for i in ("r", "i")]
+    assert graph_cli._inline_saves(listed, by_id) == {1}
+    flagged = [{"name": "x.png", "size": 10, "inline": v} for v in (False, True)]
+    assert graph_cli._inline_saves(listed, flagged) == {1}
+
+
+@patch("src.export.graph_cli._spawn")
+def test_a_file_that_cannot_be_told_apart_is_kept(mock_run, tmp_path):
+    # One listed copy was not saved, so order says nothing: keep, never lose a file.
+    listed = [_row("x.png", 10, "yes"), _row("x.png", 10, "no")]
+    assert _download(mock_run, tmp_path, listed, [("x.png", "x.png", 10)]) == ["x.png"]
 
 
 @patch("src.export.graph_cli._spawn")

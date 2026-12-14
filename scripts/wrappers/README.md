@@ -126,6 +126,47 @@ when that run reads mail through the Graph CLI (`SB_MAIL_BACKEND=auto` or `graph
 the Graph CLI answers `status`: the run goes on without its outlook-cli fallback and
 says so in its log. The jobs that still read through outlook-cli keep the skip.
 
+## Comparing attachment downloads on the two mail backends
+
+`SB_ATTACH_SHADOW=1` repeats a message's attachment download on the backend that did not
+serve it: outlook-cli when the Graph CLI did (`SB_MAIL_BACKEND=auto` or `graph`), the Graph
+CLI otherwise, which needs `GRAPH_CLI_PATH`. The repeat goes to a temporary directory that is
+deleted; names, sizes and sha256 are compared, and one line per message goes to
+`data/attachment_backend_events.jsonl` (ids, counts, sizes and hashes; file names hashed). It
+is off by default. A process compares at most `SB_ATTACH_SHADOW_MAX` messages (default 5),
+each within the timeout of the real call (60 s in the hourly sync), and none after a timeout or
+a lost login. A failed or slow repeat never fails the download. A call outlook-cli served
+because the Graph CLI failed is not compared.
+
+To turn it on for the hourly mail sync, add a drop-in and reload:
+
+```ini
+# ~/.config/systemd/user/sb-outlook-sync.service.d/attach-shadow.conf
+[Service]
+Environment=SB_ATTACH_SHADOW=1
+```
+
+```bash
+systemctl --user daemon-reload
+./brain attachment-backend-report --since <date>
+```
+
+The report counts the messages really compared, identical and differing, and apart from them
+the ones where the other backend could not run (signed out or not installed): a window of those
+proves nothing. The kinds of difference are `missing_on_graph`,
+`extra_on_graph`, `size`, `hash`, and `name`, the same bytes under another name. One `name`
+difference is known: when attachments of a message share a name, outlook-cli numbers the copies
+from `(1)` and the Graph CLI (2.8.1) from `(2)`. To turn it off, delete the drop-in and reload.
+
+### Attachment lists (`SB_GRAPH_ATTACH_LIST`)
+
+Values `1` and `0`, default `0`: `get-mail --body none`, the list of a message's attachments,
+goes to outlook-cli whatever `SB_MAIL_BACKEND` says. Leave it off until the two lists have been
+compared: the download shadow does not compare them. With `1` the Graph CLI answers, and labels
+every attachment a file, because its listing (2.8.1) has no attachment type and no link for a
+cloud attachment. A message with a row that has no content type still goes to outlook-cli. That
+was seen for embedded messages; what a cloud link looks like there is unknown.
+
 ## Calendar shadow (`SB_CAL_BACKEND`)
 
 `calendar-sync` reads the calendar through outlook-cli. With `SB_CAL_BACKEND=shadow` it

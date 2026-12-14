@@ -41,7 +41,7 @@ from src.llm_cost import (
 )
 from src.redact import redact_secrets
 from src.store.attachment_backlog import hours_since
-from src.store.file_hashes import sha256_of_file
+from src.store.file_hashes import locate_file, sha256_of_file
 from src.store.file_sweep import (
     FULLY_HELD_SQL,
     IMAGE_SUFFIXES,
@@ -401,7 +401,8 @@ def run_phase1(
             stats["heavy"] += 1
             continue
 
-        result = extract_text_from_file(file_path, mime_type or "")
+        path = locate_file(file_path, ATTACHMENTS_DIR) or file_path
+        result = extract_text_from_file(str(path), mime_type or "")
         # Attachments do NOT pass through data/staging, so the redaction applied
         # by write_json_atomic never sees them. A .env, a config dump or a
         # screenshot of a terminal reaches the store and then Vertex by this path

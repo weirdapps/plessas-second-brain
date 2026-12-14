@@ -8,6 +8,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from src.config import ATTACHMENTS_DIR
 from src.extract.image_classifier import (
     Classification,
     classify_stage1,
@@ -16,6 +17,7 @@ from src.extract.image_classifier import (
 )
 from src.redact import redact_secrets
 from src.store.email_html import markup_or_text
+from src.store.file_hashes import locate_file
 from src.store.file_sweep import (
     OCR_GARBLED_SQL,
     TRANSCRIPTION_OWED_SQL,
@@ -56,8 +58,8 @@ def file_on_disk(conn: sqlite3.Connection, sha256: str) -> Path | None:
         " AND file_path NOT LIKE 'text:%' ORDER BY id",
         (sha256,),
     ):
-        path = Path(file_path)
-        if path.exists():
+        path = locate_file(file_path, ATTACHMENTS_DIR)
+        if path is not None:
             return path
     return None
 
@@ -519,14 +521,15 @@ def run_backfill(
     for row in rows:
         file_path = row[1]
         stats["scanned"] += 1
-        if not Path(file_path).exists():
+        path = locate_file(file_path, ATTACHMENTS_DIR)
+        if path is None:
             if row[8] and _image_is_done(conn, row[8]):
                 known.append(row)
                 continue
             logger.warning(f"Image file not found: {file_path}")
             stats["missing"] += 1
             continue
-        todo.append(row)
+        todo.append((row[0], path, *row[2:]))
 
     if dry_run:
         return stats
@@ -548,14 +551,14 @@ def run_backfill(
         return deadline is not None and time.monotonic() >= deadline
 
     def _process(row, work_conn) -> bool:
-        attachment_id, file_path, filename, message_id, sender_address, content, _, html, _ = row
+        attachment_id, path, filename, message_id, sender_address, content, _, html, _ = row
         # cid: references live in the markup, which an HTML body keeps in email_html.
         position = compute_position_in_body(markup_or_text(content, html), filename)
         try:
             result = process_single_image(
                 conn=work_conn,
                 attachment_id=attachment_id,
-                img_path=Path(file_path),
+                img_path=path,
                 sender_email=sender_address,
                 message_id=message_id,
                 position_in_body=position,

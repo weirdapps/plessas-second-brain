@@ -20,7 +20,9 @@ date too. A rename that fails puts its rows back.
 
 Nothing is deleted or overwritten with other content. Where both names exist, the old one's files
 move into the new one, and a file already there with the same bytes is the same file. With
-different bytes the item is left whole under its old name and reported (exit 1).
+different bytes an attachment directory is left whole under its old name and reported (exit 1).
+An old extraction file is then one that a later extraction replaced (extraction_files.py reads the
+new name first), and goes to extracted/superseded/, which nothing reads.
 
 --apply holds the sync's lock, and the other jobs that write here take none: stop the timers
 first. It refuses to run on a replica.
@@ -38,6 +40,7 @@ from src.message_names import fold, is_bare_id, message_id_of, safe_name
 from src.store.file_hashes import locate_file
 
 _PATH_COLUMNS = (("attachments", "file_path"), ("sharepoint_links", "fetched_path"))
+SUPERSEDED = "superseded"
 SHOWN = 20
 
 
@@ -91,6 +94,7 @@ def _files_under(directory: Path) -> list[Path]:
 
 
 def _same_bytes(a: Path, b: Path) -> bool:
+    filecmp.clear_cache()  # it answers for a changed file of the same size and mtime
     return a.is_file() and b.is_file() and filecmp.cmp(a, b, shallow=False)
 
 
@@ -145,6 +149,16 @@ def _directories(conn: sqlite3.Connection, root: Path, stats: dict, apply: bool)
         stats["dirs_renamed"] += on_disk
 
 
+def _aside(old: Path, name: str) -> Path | None:
+    """Where in superseded/ the extraction `old` goes: `name`, or `name` with its mtime when that
+    holds other content. None when both do."""
+    for target in (f"{name}.json", f"{name}.{int(old.stat().st_mtime)}.json"):
+        path = old.parent / SUPERSEDED / target
+        if not os.path.lexists(path) or _same_bytes(old, path):
+            return path
+    return None
+
+
 def _extractions(directory: Path, stats: dict, apply: bool) -> None:
     names = set(os.listdir(directory))
     stats["files_done"] = sum(
@@ -152,17 +166,22 @@ def _extractions(directory: Path, stats: dict, apply: bool) -> None:
     )
     for name in sorted(n for n in names if n.endswith(".json") and is_bare_id(n[:-5])):
         stats["files_found"] += 1
-        old, new = directory / name, directory / f"{safe_name(name[:-5])}.json"
+        safe = safe_name(name[:-5])
+        old, new, counted = directory / name, directory / f"{safe}.json", "files_renamed"
         if new.name in names and not _same_bytes(old, new):
-            stats["conflicts"].append(str(old))
-            continue
+            aside = _aside(old, safe)
+            if aside is None:
+                stats["conflicts"].append(str(old))
+                continue
+            new, counted = aside, "files_set_aside"
         if apply:
             try:
+                new.parent.mkdir(exist_ok=True)
                 os.replace(old, new)
             except OSError as e:
                 stats["failed"].append(f"{old}: {e}")
                 continue
-        stats["files_renamed"] += 1
+        stats[counted] += 1
 
 
 def _within_directories(conn: sqlite3.Connection, root: Path, stats: dict, apply: bool) -> None:
@@ -214,7 +233,7 @@ def migrate(conn: sqlite3.Connection, data_root: Path, *, apply: bool) -> dict:
     """Count the old names under `data_root`, and with `apply` rename them (module docstring).
     A dry run counts in `*_renamed`, `rows_updated` and `in_directory` what --apply would do."""
     stats: dict = dict.fromkeys(
-        "dirs_found dirs_renamed dirs_done files_found files_renamed files_done"
+        "dirs_found dirs_renamed dirs_done files_found files_renamed files_set_aside files_done"
         " rows_updated in_directory".split(),
         0,
     )
@@ -315,6 +334,7 @@ def _print_stats(stats: dict) -> None:
             f"  {label}: {stats[f'{kind}_found']:,} found under a bare id,"
             f" {stats[f'{kind}_renamed']:,} renamed, {stats[f'{kind}_done']:,} already done"
         )
+    print(f"  superseded extractions, set aside in {SUPERSEDED}/: {stats['files_set_aside']:,}")
     print(f"  recorded paths updated: {stats['rows_updated']:,}")
     print(f"  files told apart from another in their directory: {stats['in_directory']:,}")
     print(f"  conflicts, left as they were: {len(stats['conflicts']):,}")

@@ -31,6 +31,7 @@ from src.extract import attachment_pipeline
 from src.extract import reextract as rx
 from src.extract.image_pipeline import run_transcription
 from src.extract.ocr_garble import OCR_GARBLED_NOTE, is_garbled
+from src.message_names import safe_name
 from src.store.file_hashes import locate_file
 from src.store.file_sweep import (
     DELETABLE,
@@ -252,14 +253,14 @@ def _run(path, root, **kw):
 # --- fetched, matched and put back -------------------------------------------------------------
 
 
-def test_a_swept_original_is_put_back_where_its_row_records_it(store, mailbox):
+def test_a_swept_original_is_put_back_in_its_messages_directory(store, mailbox):
     path, conn, root = store
     att = _garbled(conn, root, _email(conn, MESSAGE), MESSAGE)
     mailbox.holds(MESSAGE, ("scan.png", SCAN), ("logo.png", LOGO))
 
     stats = _run(path, root)
 
-    restored = root / MESSAGE / "scan.png"
+    restored = root / safe_name(MESSAGE) / "scan.png"
     assert restored.read_bytes() == SCAN
     assert (stats["messages_tried"], stats["fetched"]) == (1, 1)
     assert _attachment(conn, att) == {
@@ -268,7 +269,7 @@ def test_a_swept_original_is_put_back_where_its_row_records_it(store, mailbox):
         "sha256": sha256_of_bytes(SCAN),
     }
     # The message's other file was not asked for, and is not kept.
-    assert _files(root) == [f"{MESSAGE}/scan.png"]
+    assert _files(root) == [f"{safe_name(MESSAGE)}/scan.png"]
     args = mailbox.calls[0]
     assert args[:2] == ["download-attachments", MESSAGE]
     assert "--include-inline" in args
@@ -319,7 +320,7 @@ def test_a_fetched_image_is_found_by_the_image_pass(store, mailbox):
 
     _run(path, root)
 
-    assert _attachment(conn, att)["file_path"] == str(root / MESSAGE / "scan.png")
+    assert _attachment(conn, att)["file_path"] == str(root / safe_name(MESSAGE) / "scan.png")
     assert run_transcription(conn, dry_run=True)["candidates"] == 1
 
 
@@ -333,7 +334,7 @@ def test_a_relative_root_records_an_absolute_path(store, mailbox, monkeypatch):
 
     rg.refetch_garbled(str(path), root=root.name, workers=1)
 
-    assert _attachment(conn, att)["file_path"] == str(root / MESSAGE / "scan.png")
+    assert _attachment(conn, att)["file_path"] == str(root / safe_name(MESSAGE) / "scan.png")
 
 
 def test_one_download_serves_every_row_of_a_message(store, mailbox):
@@ -358,7 +359,7 @@ def test_a_file_is_matched_by_its_bytes_not_its_name(store, mailbox):
 
     _run(path, root)
 
-    assert (root / MESSAGE / "scan.png").read_bytes() == SCAN
+    assert (root / safe_name(MESSAGE) / "scan.png").read_bytes() == SCAN
     assert _attachment(conn, att)["file_removed_at"] is None
 
 
@@ -369,7 +370,7 @@ def test_a_row_with_no_hash_is_matched_by_name_and_size(store, mailbox):
 
     _run(path, root)
 
-    assert (root / MESSAGE / "scan.png").read_bytes() == SCAN
+    assert (root / safe_name(MESSAGE) / "scan.png").read_bytes() == SCAN
     assert _attachment(conn, att)["sha256"] == sha256_of_bytes(SCAN)
 
 
@@ -474,7 +475,7 @@ def test_a_moved_message_is_asked_for_by_the_id_of_its_copy(store, mailbox):
     assert mailbox.asked() == [MESSAGE, ARCHIVED]
     assert (stats["fetched"], stats["gone"]) == (1, 0)
     assert rg.fetch_states(conn)[att]["state"] == "fetched"
-    assert (root / MESSAGE / "scan.png").read_bytes() == SCAN
+    assert (root / safe_name(MESSAGE) / "scan.png").read_bytes() == SCAN
 
 
 @pytest.mark.parametrize(
@@ -679,7 +680,7 @@ def test_the_sweep_keeps_a_fetched_original_until_reextract_reads_it(store, mail
     path, conn, root = store
     att = _letter(conn, root, mailbox)
     _run(path, root)
-    letter = root / MESSAGE / "letter.pdf"
+    letter = root / safe_name(MESSAGE) / "letter.pdf"
 
     kept = sweep_files(conn, root, SweepPolicy(apply=True))
 

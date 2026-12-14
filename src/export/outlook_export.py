@@ -26,6 +26,7 @@ from src.export.state import (
     save_outlook_sync_state,
     write_json_atomic,
 )
+from src.message_names import safe_name
 
 logger = logging.getLogger(__name__)
 
@@ -272,7 +273,8 @@ def download_attachments_for_messages(
 ) -> dict:
     """
     For each message with HasAttachments=True, download the file payloads
-    via `outlook-cli download-attachments` into base_dir/<message_id>/.
+    via `outlook-cli download-attachments` into each one's directory under
+    base_dir (src/message_names.py).
 
     Returns a summary dict: {scanned, downloaded_messages, failed_messages,
     timed_out}, the last the ids whose download ran out of time. Failures are
@@ -291,7 +293,7 @@ def download_attachments_for_messages(
         msg_id = msg.get("Id")
         if not msg_id:
             continue
-        msg_dir = base_dir / msg_id
+        msg_dir = base_dir / safe_name(msg_id)
         msg_dir.mkdir(parents=True, exist_ok=True)
         # --overwrite because list-mail's --since is inclusive: the cursor's
         # own message is re-listed every run, and without it outlook-cli

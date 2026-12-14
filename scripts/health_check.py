@@ -46,6 +46,7 @@ from src.export.outlook_attachments import (  # noqa: E402
     ORPHAN_GRACE_DAYS,
     is_abandoned_orphan,
 )
+from src.message_names import message_id_of  # noqa: E402
 from src.store.attachment_backlog import attachment_backlog  # noqa: E402
 from src.store.file_hashes import sha256_of_file  # noqa: E402
 from src.store.schema import SUMMARISED_ATTACHMENT_IDS_SQL  # noqa: E402
@@ -700,7 +701,7 @@ def check_teams(db):
 def count_unregistered_attachment_dirs(db, root: Path | None = None) -> int:
     """Downloaded attachment directories the database has no email for.
 
-    outlook-cli writes binaries into data/attachments/<message_id>/, and a
+    outlook-cli writes binaries into a directory per message, and a
     separate pass registers them as rows. That pass DEFERS any directory whose
     message_id has no row in `emails`, so a directory whose email never loaded is
     deferred again on every run, for ever. Nothing downstream reads the disk, so
@@ -720,7 +721,8 @@ def count_unregistered_attachment_dirs(db, root: Path | None = None) -> int:
     file_path is what the pipeline actually resolves, so that is the honest
     question to ask.
 
-    Compared on the directory's BASENAME rather than its full path, because
+    Compared on the message id in the directory's BASENAME (src/message_names.py)
+    rather than on its full path, because
     file_path is stored absolute and this script has no guaranteed CWD.
     """
     return sum(split_unregistered_attachment_dirs(db, root))
@@ -762,7 +764,7 @@ def split_unregistered_attachment_dirs(
         return 0, 0, 0
     try:
         referenced = {
-            os.path.basename(os.path.dirname(fp))
+            message_id_of(os.path.basename(os.path.dirname(fp)))
             for (fp,) in db.execute("SELECT file_path FROM attachments WHERE file_path IS NOT NULL")
         }
     except sqlite3.OperationalError:
@@ -780,7 +782,7 @@ def split_unregistered_attachment_dirs(
     # Hash only a file whose size some registered copy has, unless a row's size is unknown.
     sizes = None if any(size is None for _sha, size in hashed) else {s for _h, s in hashed}
     pending = abandoned = copies = 0
-    for name in on_disk - referenced:
+    for name in (n for n in on_disk if message_id_of(n) not in referenced):
         if _holds_only_copies(root / name, held, sizes):
             copies += 1
         elif is_abandoned_orphan(root / name, grace_days, now):

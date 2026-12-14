@@ -11,6 +11,7 @@ from pathlib import Path
 
 from src.config import ATTACHMENTS_DIR
 from src.extract.image_classifier import sha256_of_file
+from src.message_names import dir_names
 
 __all__ = ["HASH_BATCH", "hash_attachments", "locate_file", "sha256_of_file"]
 
@@ -21,13 +22,17 @@ def locate_file(file_path: str, root: Path) -> Path | None:
     """The file behind a row: its recorded path, else the same directory and name under root.
 
     Rows written by the retired Mac exporter carry Mac paths while their files sit in this
-    host's tree, which is also how the sweep finds them (by directory and name).
+    host's tree, which is also how the sweep finds them (by directory and name). The directory
+    is tried under both its names (src/message_names.py).
     """
     recorded = Path(file_path)
     if recorded.is_file():
         return recorded
-    here = root / recorded.parent.name / recorded.name
-    return here if here.is_file() else None
+    for directory in dir_names(recorded.parent.name):
+        here = root / directory / recorded.name
+        if here.is_file():
+            return here
+    return None
 
 
 def hash_attachments(

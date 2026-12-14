@@ -516,11 +516,12 @@ def _files(conn: sqlite3.Connection, cutoff: str | None, staging: bool) -> list[
     """The files under the data home that held the chosen parents' content, and no kept
     row names. Read before the rows go."""
     from src import config
+    from src.message_names import dir_names, message_id_of
 
     out: list[Path] = []
     att_root = Path(config.ATTACHMENTS_DIR)
     kept = {
-        (Path(p).parent.name, Path(p).name)
+        (message_id_of(Path(p).parent.name), Path(p).name)
         for (p,) in conn.execute(
             "SELECT file_path FROM attachments WHERE file_path IS NOT NULL"
             " AND id NOT IN (SELECT id FROM _f_attachments)"
@@ -530,9 +531,9 @@ def _files(conn: sqlite3.Connection, cutoff: str | None, staging: bool) -> list[
         "SELECT file_path FROM attachments WHERE id IN (SELECT id FROM _f_attachments)"
         " AND file_path IS NOT NULL AND file_removed_at IS NULL"
     ):
-        key = (Path(p).parent.name, Path(p).name)
+        key = (message_id_of(Path(p).parent.name), Path(p).name)
         if key not in kept:
-            out.append(att_root / key[0] / key[1])
+            out += [att_root / directory / key[1] for directory in dir_names(key[0])]
     if "sharepoint_links" in _tables(conn):
         # By name under the SharePoint directory, as attachments are matched: a stored path
         # is the producer's spelling. A file a kept document's link names too stays.

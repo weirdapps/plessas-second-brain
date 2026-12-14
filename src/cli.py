@@ -2122,6 +2122,9 @@ READ_ONLY_COMMANDS = frozenset(
         # run reads; without it each refuses on a replica itself (exit 2).
         "mail-times",
         "mail-attachments",
+        # `brain maint case-safe-names`: the dry run and --verify read; --apply refuses on a
+        # replica itself (exit 2).
+        "case-safe-names",
         # Writes an outbox of Teams transcripts on the Mac and never opens the store.
         "meetings-fetch",
     }
@@ -3613,6 +3616,10 @@ def main():
     from src.store import nul_text
 
     nul_text.add_maint_parser(maint_subparsers)
+    # case-safe-names (src/store/case_safe_names.py): maint-only.
+    from src.store import case_safe_names
+
+    case_safe_names.add_maint_parser(maint_subparsers)
     session_notes.add_maint_parser(maint_subparsers)
 
     # Parse and execute

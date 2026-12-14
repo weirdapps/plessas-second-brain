@@ -22,6 +22,7 @@ from src.export.sharepoint_fetcher import (
     record_link_in_db,
 )
 from src.extract.attachment_extractors import sniff_mime_type
+from src.message_names import dir_names, message_id_of, safe_name
 from src.store.file_hashes import sha256_of_file
 
 logger = logging.getLogger(__name__)
@@ -87,7 +88,7 @@ def process_message_attachments(
     if not attachments:
         return result
 
-    msg_dir = base_dir / msg_id
+    msg_dir = base_dir / safe_name(msg_id)
     sharepoint_dir = msg_dir / "sharepoint"
 
     # Bucket by type
@@ -155,8 +156,8 @@ def register_downloaded_attachments(
 
     Downloading and recording are separate halves, and only the download half
     was ever built for the outlook-cli path — `download_attachments_for_messages`
-    writes binaries to <base_dir>/<message_id>/ and returns. The recording half
-    lived exclusively in the Apple Mail exporter (since removed), which drove
+    writes binaries to the message's directory (src/message_names.py) and returns.
+    The recording half lived exclusively in the Apple Mail exporter (since removed), which drove
     Mail.app over AppleScript and was skipped off macOS. So the VPS accumulated
     7,387 files
     that no downstream stage could see, because every one of them reads the
@@ -184,7 +185,7 @@ def register_downloaded_attachments(
     WARN that can never clear. Neither is a refusal: an aged directory still
     registers the moment its email shows up.
 
-    `only` names the message directories to scan, and None scans every one (see
+    `only` names the messages, or their directories, to scan, and None scans every one (see
     register_new_downloads). `limited` says the limit stopped the pass with files left.
     """
     stamp = now or datetime.now().isoformat()
@@ -229,12 +230,14 @@ def register_downloaded_attachments(
         msg_dirs = sorted(base_dir.iterdir())
     else:
         # Directory names only: a name that is a path would reach outside the tree.
-        msg_dirs = sorted(base_dir / name for name in set(only) if name and Path(name).name == name)
+        msg_dirs = sorted(
+            {base_dir / d for n in only if n and Path(n).name == n for d in dir_names(n)}
+        )
     for msg_dir in msg_dirs:
         if not msg_dir.is_dir():
             continue
         stats["scanned"] += 1
-        message_id = msg_dir.name
+        message_id = message_id_of(msg_dir.name)
 
         # A directory named by a copy's Graph id (a move to Archive mints one)
         # belongs to the email the loader kept, under that email's own message_id:

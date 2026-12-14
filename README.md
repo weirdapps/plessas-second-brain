@@ -893,6 +893,7 @@ python -m src.cli maint reextract --decoding                # read again the UTF
 python -m src.cli maint reextract --failed --estimate       # summaries that failed under a call shape before v2-text: price, then run without --estimate
 python -m src.cli maint utc-stamps [--apply]                 # attachment and sync stamps stored in local time, converted to UTC (dry run by default)
 python -m src.cli maint strip-nul [--apply]                  # take the NUL characters out of the stored attachment texts (dry run by default)
+python -m src.cli maint case-safe-names [--apply | --verify]  # names made from a bare message id, renamed so a disk that folds letter case keeps them apart (dry run by default; DEPLOY section 12)
 python -m src.cli maint sharepoint-shells [--apply]          # forget the hollow SharePoint documents an old fetch left; queue the links not held
 python -m src.cli maint calendar-bodies --limit 500          # fetch the text of calendar events stored without it; no model call
 python -m src.cli maint topic-pages [--topic NAME] [--estimate]  # every live topic's page again (or one), new evidence or not; --estimate prices it
@@ -935,6 +936,7 @@ src/
   cli.py                       Command-line entry (`brain` wrapper points here): parsing, thin commands
   mcp_call.py                  `brain tool`: an MCP tool called through the server's own call, JSON out
   config.py                    Paths, env-driven settings, schema version
+  message_names.py             File and directory names made from message ids, safe where letter case is folded
   mcp_server.py                MCP server (MCPServer, mcp SDK v2), 28 tools; a crash reaches the client in words
   mcp_http.py                  Streamable-HTTP serving: bearer auth, loopback only
   mcp_results.py               The tools' return types, which their output schemas are built from
@@ -1063,6 +1065,7 @@ src/
     attachment_backlog.py      How many attachments wait for their text or summary, and since when
     stamps.py                  Attachment and sync stamps in UTC; both stored forms read as instants (`utc-stamps`)
     file_hashes.py             Content hashes for attachment files
+    case_safe_names.py         Renames what is named by a bare message id (`case-safe-names`)
     file_sweep.py              Deletes attachment files whose content is already stored
     forget.py                  Forgets documents: their rows and their vectors
     figures.py                 The numbers registry: report series, editions, figures with supersession; `figures` and its backfill

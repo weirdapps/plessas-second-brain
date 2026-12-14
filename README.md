@@ -963,6 +963,9 @@ src/
     news_export.py             News-reader digests and articles into staging batches
     teams_cli.py               teams-cli subprocess wrapper
     teams_export.py            Teams chats, threads, messages
+    teams_graph.py             The Graph CLI's answers in teams-cli's shape
+    teams_shadow.py            SB_TEAMS_BACKEND=shadow: a sample of the reads compared with the Graph CLI's
+    teams_backend_report.py    `teams-backend-report`: that comparison in numbers
     inbox_reconcile.py         Inbox to Archive move detection; Deleted Items and Junk as state
     mail_reconcile.py          `mail-reconcile`: the Outlook messages the store lacks, staged again
     refetch_garbled.py         `refetch-garbled`: swept originals of garbled OCR texts, from the mailbox

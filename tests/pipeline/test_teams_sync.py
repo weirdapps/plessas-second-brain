@@ -97,3 +97,35 @@ def test_a_store_that_is_not_there_exits_1(stages, tmp_path):
 
     assert exc.value.code == 1
     assert calls == []
+
+
+def test_the_shadow_runs_last_and_only_when_switched_on(stages, monkeypatch):
+    calls, _, _, run = stages
+    budgets = []
+
+    def shadow(budget_s):
+        calls.append("shadow")
+        budgets.append(budget_s)
+
+    monkeypatch.setattr("src.export.teams_shadow.run", shadow)
+
+    run()
+    assert "shadow" not in calls
+
+    monkeypatch.setenv("SB_TEAMS_BACKEND", "shadow")
+    run()
+    assert calls[-2:] == ["embed", "shadow"]
+    assert budgets == [teams_sync.TEAMS_SHADOW_BUDGET_S]
+
+
+def test_a_late_run_leaves_the_shadow_out(stages, monkeypatch):
+    """The unit is killed at its timeout: a run already past the margin compares nothing."""
+    calls, _, _, run = stages
+    clock = iter([0.0])
+    monkeypatch.setattr(teams_sync.time, "monotonic", lambda: next(clock, 505.0))
+    monkeypatch.setattr("src.export.teams_shadow.run", lambda budget_s: calls.append("shadow"))
+    monkeypatch.setenv("SB_TEAMS_BACKEND", "shadow")
+
+    assert run() == 0
+
+    assert "shadow" not in calls

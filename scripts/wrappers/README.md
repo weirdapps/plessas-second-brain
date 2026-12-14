@@ -126,6 +126,43 @@ when that run reads mail through the Graph CLI (`SB_MAIL_BACKEND=auto` or `graph
 the Graph CLI answers `status`: the run goes on without its outlook-cli fallback and
 says so in its log. The jobs that still read through outlook-cli keep the skip.
 
+## The Teams backend switch
+
+`SB_TEAMS_BACKEND` says who answers the Teams sync. `teams-cli`, the default, is
+teams-cli alone. `shadow` is the same, and the run then reads a sample of the same teams,
+chats and channels through the Graph CLI and logs how the two compare
+(`src/export/teams_shadow.py`). `auto` and `graph` are not built: they, like any
+misspelling, mean `teams-cli`.
+
+The shadow writes nothing to `brain.db`. It starts after the sync's last stage, uses at
+most 35 s, skips a run that is already late, and no failure of it reaches the sync's exit
+code. To switch it on, add a drop-in of `sb-teams-sync.service`
+(`~/.config/systemd/user/sb-teams-sync.service.d/teams-backend.conf`), then
+`systemctl --user daemon-reload`:
+
+```ini
+[Service]
+Environment=SB_TEAMS_BACKEND=shadow GRAPH_CLI_PATH=<absolute path of the Graph CLI>
+```
+
+Delete the drop-in to switch it off. One hourly run in three compares
+(`SB_TEAMS_SHADOW_EVERY`, 1 for every run), with the messages of at most 12 chats and
+channels (`SB_TEAMS_SHADOW_UNITS`). The Graph CLI's times are read as UTC, so its own
+`timezone` setting must be unset or UTC.
+
+```bash
+./brain teams-backend-report --since 2026-12-15
+```
+
+The gate to the next stage is 14 days without a mismatch. The report lists apart, as
+known differences, what the Graph CLI cannot give, such as the quote inside a quoted
+answer or the content of a call record; the next stage needs a decision on each. The
+events file, `data/teams_backend_events.jsonl`, holds ids, counts, field names and
+hashes, no text and no name.
+
+Not compared: `raw_json` (its shape differs by design, and with it the links of files sent
+in a message), reactions, MRI resolution and the directory lookup.
+
 ## Verifying a change
 
 CI parses every script with the interpreter named in its shebang, and fails on a

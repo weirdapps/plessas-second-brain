@@ -6,6 +6,7 @@ Playwright login. Mirrors src/export/outlook_cli.py.
 """
 
 import json
+import os
 import subprocess
 from typing import Any
 
@@ -62,7 +63,12 @@ def run_teams_cli(args: list[str], timeout_sec: int = 60) -> Any:
     )
 
     if result.returncode == 0:
-        return json.loads(result.stdout) if result.stdout.strip() else None
+        payload = json.loads(result.stdout) if result.stdout.strip() else None
+        if os.environ.get("SB_TEAMS_BACKEND"):
+            from src.export import teams_shadow
+
+            teams_shadow.note(args, payload)
+        return payload
 
     if result.returncode == 4:
         raise TeamsCliAuthRequired(result.stderr.strip())

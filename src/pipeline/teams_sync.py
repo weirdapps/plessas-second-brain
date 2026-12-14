@@ -5,6 +5,7 @@ run(args) with the argparse namespace.
 """
 
 import sys
+import time
 from pathlib import Path
 
 # --- Wall-clock budget for one Teams sync run -------------------------------
@@ -21,8 +22,9 @@ from pathlib import Path
 #   step 4 MRIs        40 s   already capped at 50 lookups/run
 #   step 5 extract    150 s   LLM per thread
 #   step 6 embed       30 s   local
+#   shadow             35 s   only under SB_TEAMS_BACKEND=shadow, after all of the above
 #                     ----
-#                     470 s of 600 s
+#                     505 s of 600 s
 #
 # The pull rotates oldest-first, so every chat is read about every two hours,
 # and deferred threads stay pending for the next run.
@@ -32,13 +34,26 @@ TEAMS_BOUND_OBSERVED_S = 10.0
 TEAMS_MRI_OBSERVED_S = 40.0
 TEAMS_EXTRACT_DEADLINE_S = 150.0
 TEAMS_EMBED_OBSERVED_S = 30.0
+TEAMS_SHADOW_BUDGET_S = 35.0
 TEAMS_UNIT_TIMEOUT_S = 600.0
+# The shadow starts only while the run is this far inside the timeout, and has ten
+# seconds to use: it must not be what gets the unit killed.
+TEAMS_SHADOW_END_S = TEAMS_UNIT_TIMEOUT_S * 0.85
+TEAMS_SHADOW_LEAST_S = 10.0
 
 # Step 6 embeds by count, capped so the 30 s above still holds when a backlog
 # appears: threads are now re-selected when their vector is missing from the
 # index, and 5,336 were missing on 2026-09-23. 500 is five embedding batches and
 # one index save; the backlog drains over a day of hourly runs.
 TEAMS_EMBED_LIMIT = 500
+
+
+def _shadow(budget_s: float) -> None:
+    """Compare a sample of this run's reads with the Graph CLI's (src/export/teams_shadow.py)."""
+    from src.export import teams_shadow
+
+    if teams_shadow.enabled() and budget_s >= TEAMS_SHADOW_LEAST_S:
+        teams_shadow.run(budget_s)
 
 
 def run(args):
@@ -50,6 +65,7 @@ def run(args):
     from src.store.embeddings import build_teams_index
     from src.store.schema import ensure_schema, get_connection
 
+    started = time.monotonic()
     db_path = str(args.db)
     if not Path(db_path).exists():
         print("Error: Database not found.", file=sys.stderr)
@@ -120,6 +136,7 @@ def run(args):
     print(f"  {n} new/updated embeddings")
 
     conn.close()
+    _shadow(min(TEAMS_SHADOW_BUDGET_S, TEAMS_SHADOW_END_S - (time.monotonic() - started)))
     print("teams-sync complete.")
 
     # The later steps still ran on what was already stored. 5 is "upstream

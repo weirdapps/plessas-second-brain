@@ -1,7 +1,7 @@
 """Adapter that answers teams-cli's read verbs through the Graph CLI.
 
 graph_cli.py does this for mail; teams_shadow.py is the only caller of this one. The
-Graph CLI's commands, as version 2.8.1 answers them:
+Graph CLI's commands, as version 2.12.0 answers them:
 
     teams list --top N --json                        -> {"data": [{"id", "name"}]}
     teams channels list --team T --top N --json      -> {"data": [{"id", "name"}]}
@@ -9,23 +9,25 @@ Graph CLI's commands, as version 2.8.1 answers them:
                                                         "members": <count>, "lastMessage"}]}
     teams chats read <id> --json                     -> that row plus "membersDetail"
     teams chats messages <id> --top N --format html  -> {"data": [{"id", "createdUtc", "from",
-                                                        "fromId", "type", "body", "edited"}]}
+                                                        "fromId", "type", "body", "edited",
+                                                        "files": [{"name", "contentUrl"}],
+                                                        "deletedDateTime",
+                                                        "lastModifiedDateTime"}]}
     teams channels messages --team T --channel C ... -> the same rows, each with "replies"
     "nextSkip" beside "data" says that more rows follow.
     config get timezone                              -> a zone's name, or "(not set)"
 
-"createdUtc" is in UTC on every host. "lastMessage" and "edited" name no zone: they are in
-the CLI's configured one, which TZ does not override, or in TZ when none is configured.
+"createdUtc", "deletedDateTime" and "lastModifiedDateTime" are in UTC on every host.
+"lastMessage" and "edited" name no zone: they are in the CLI's configured one, which TZ does
+not override, or in TZ when none is configured.
 
 Chat, channel and message ids are teams-cli's. The rest is translated here, except what
 the Graph CLI does not give, which a live mode would have to settle first:
 
-  - a quoted reply's quote, and the whole text of a forwarded message: the body holds an
-    empty <attachment> in its place;
   - the content of a system message (who joined, who was on a call): its event name only;
   - the sender of a system message or of an app;
-  - the files sent with a message (properties.files): their names, no address;
-  - when a message was deleted, its version and its reactions;
+  - of a file sent with a message (properties.files), more than its name and address;
+  - the second of an edit, and a message's reactions;
   - some notices: no row at all for FileAdd and TopicTopicUpdated, and now and then none
     for a member added or removed;
   - the title, the members and the messages of a chat whose type it calls "other";
@@ -34,6 +36,7 @@ the Graph CLI does not give, which a live mode would have to settle first:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -73,22 +76,46 @@ EVENT_TYPES = {
 
 _EVERY = "500"  # teams, and channels of a team: one call takes them all
 
-_EMOJI = re.compile(r"<emoji\b([^>]*)>(?:\s*</emoji>)?", re.IGNORECASE)
+_EMOJI = re.compile(r"<(?:custom)?emoji\b([^>]*)>(?:\s*</(?:custom)?emoji>)?", re.IGNORECASE)
+# Where a file or a card hangs in the body. The chat service writes nothing there.
+_ATTACHMENT = re.compile(r"<attachment\b[^>]*>(?:\s*</attachment>)?", re.IGNORECASE)
 _CODE_BLOCK = re.compile(r"<(/?)codeblock\b[^>]*>", re.IGNORECASE)
 _ALT = re.compile(r'\balt="([^"]*)"', re.IGNORECASE)
+_SKIN_TONE_TWICE = re.compile("([\U0001f3fb-\U0001f3ff])\\1")  # as the Graph CLI gives it
+
+# The line the Graph CLI opens a forwarded or a quoted text with. The chat service has none for
+# the first, and for the second the name alone.
+_FORWARDED = re.compile(
+    r"<blockquote><div>\[forwarded(?:, [\d :-]+)?\]</div>(<div>.*?</div></blockquote>)", re.DOTALL
+)
+_QUOTED = re.compile(
+    r"<blockquote><div>\[quote from ([^<]*)\]</div><div>(.*?)</div></blockquote>", re.DOTALL
+)
+_QUOTE = r"<blockquote><strong>\1</strong><p>\2</p></blockquote>"
 
 
 def _emoji_as_image(tag: re.Match[str]) -> str:
     """The chat service writes an emoji as an image whose alt text is the character,
     which html_text shows; an <emoji> element would show nothing."""
     alt = _ALT.search(tag.group(1))
-    return f'<img alt="{alt.group(1)}">' if alt else ""
+    return f'<img alt="{_SKIN_TONE_TWICE.sub(r"\1", alt.group(1))}">' if alt else ""
+
+
+def _as_forwarded(block: re.Match[str]) -> str:
+    """The chat service's form of a forwarded text. An image in it is an <img>, and to the
+    Graph CLI the word [image]."""
+    return "<blockquote>" + block.group(1).replace("[image]", '<img alt="image">')
 
 
 def seven_digits(stamp: str) -> str:
     """A UTC time with the seven fraction digits the chat service writes."""
     whole, _, fraction = stamp.rstrip("Z").partition(".")
     return f"{whole}.{fraction:0<7}Z"
+
+
+def _ms(stamp: str) -> str:
+    """A UTC time in the milliseconds of the chat service's `version` and `deletetime`."""
+    return str(round(datetime.fromisoformat(stamp).timestamp() * 1000))
 
 
 def configured_zone(timeout_sec: int) -> tzinfo:
@@ -117,14 +144,21 @@ def _message(row: dict, zone: tzinfo, *, post: bool = False) -> dict:
     if kind == "event":
         message_type = EVENT_TYPES.get(body, f"ThreadActivity/{body[:1].upper()}{body[1:]}")
     elif kind == "deleted":
-        # No time of deletion is given, so the message's own stands in: enough to say
-        # that it is deleted, not to say that this copy is later than a stored one.
         message_type = "RichText/Html"
-        properties["deletetime"] = str(row["id"])
+        # With no time given the message's own stands in: it says that it is deleted.
+        deleted = row.get("deletedDateTime")
+        properties["deletetime"] = _ms(deleted) if deleted else str(row["id"])
         body = ""
     else:
         message_type = "RichText/Html" if _holds_markup(body) else "Text"
+        body = _ATTACHMENT.sub("", body)
         body = _CODE_BLOCK.sub(r"<\1pre>", _EMOJI.sub(_emoji_as_image, body))
+        body = _QUOTED.sub(_QUOTE, _FORWARDED.sub(_as_forwarded, body))
+    if row.get("files"):
+        properties["files"] = json.dumps(
+            [{"title": f["name"], "objectUrl": f["contentUrl"]} for f in row["files"]]
+        )
+    modified = row.get("lastModifiedDateTime")
     created = row.get("createdUtc") or ""
     return {
         "id": row["id"],
@@ -134,6 +168,7 @@ def _message(row: dict, zone: tzinfo, *, post: bool = False) -> dict:
         "from": f"8:orgid:{row['fromId']}" if row.get("fromId") else None,
         # The channel service gives a post's time as it is; every other one is padded.
         "composetime": created if post or not created else seven_digits(created),
+        "version": _ms(modified) if modified else None,
         "properties": properties,
     }
 

@@ -54,6 +54,7 @@ def _old(n=1, **over):
         "imdisplayname": "Alpha, Al",
         "from": f"https://example.invalid/v1/users/ME/contacts/8:orgid:{USER}",
         "composetime": f"2026-12-01T09:0{n}:00.1000000Z",
+        "version": str(1796115600100 + 60_000 * n),
         "properties": {},
         **over,
     }
@@ -69,6 +70,9 @@ def _new(n=1, **over):
         "type": "message",
         "body": f"<p>secret text {n}</p>",
         "edited": "",
+        "deletedDateTime": "",
+        "lastModifiedDateTime": f"2026-12-01T09:0{n}:00.1Z",
+        "files": [],
         **over,
     }
 
@@ -103,6 +107,8 @@ def test_agreement_is_a_match():
         ({"body": "<p>other words</p>"}, "content_text"),
         ({"type": "deleted", "body": ""}, "deleted"),
         ({"edited": "2026-12-01 09:05"}, "edited"),
+        ({"lastModifiedDateTime": "2026-12-01T09:01:00.2Z"}, "version"),
+        ({"files": [{"name": "a.pdf", "contentUrl": "https://files.invalid/a.pdf"}]}, "files"),
     ],
 )
 def test_each_field_that_differs_is_named(change, field):
@@ -141,31 +147,101 @@ def test_only_the_span_both_reads_cover_is_compared():
 
 
 def test_a_change_between_the_two_reads_settles_on_a_second_read():
-    changed = {"messages": [_old(content="<p>edited</p>", properties={"edittime": "1"})]}
-    new = [_new(body="<p>edited</p>", edited="2026-12-01 09:05")]
+    edit = {"edittime": "1796115912345"}
+    changed = {
+        "messages": [_old(content="<p>edited</p>", properties=edit, version="1796115912345")]
+    }
+    new = [
+        _new(
+            body="<p>edited</p>",
+            edited="2026-12-01 09:05",
+            lastModifiedDateTime="2026-12-01T09:05:12.345Z",
+        )
+    ]
     event = _compare({"messages": [_old()]}, new, again=changed)
     assert event["outcome"] == "match" and event["settled"] is True
 
 
-FORWARD = (
-    '<blockquote itemscope itemtype="http://example.invalid/Forward"><p>passed on</p></blockquote>'
+FORWARD = '<blockquote itemtype="http://example.invalid/Forward">\n<p>passed on</p>\n</blockquote>'
+NEW_FORWARD = (
+    "<blockquote><div>[forwarded, 2026-11-30 08:15]</div><div><p>passed on</p>\n</div></blockquote>"
 )
-QUOTE = '<blockquote itemtype="x/Reply" itemid="77"><strong>Beta, Bo</strong><p>earlier</p></blockquote>'
+QUOTE = (
+    '<blockquote itemscope itemtype="http://example.invalid/Reply" itemid="77">'
+    '<strong itemprop="mri">Beta, Bo</strong><span itemprop="time" itemid="77"></span>'
+    '<p itemprop="preview">earlier</p></blockquote>\n'
+)
+NEW_QUOTE = "<blockquote><div>[quote from Beta, Bo]</div><div>earlier</div></blockquote>\n"
+FILE = {"name": "a.pdf", "contentUrl": "https://files.invalid/a.pdf"}
+
+
+def _old_files(*files):
+    return {"properties": {"files": json.dumps(list(files))}}
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ({"content": QUOTE + "<p>agreed</p>"}, {"body": NEW_QUOTE + "<p>agreed</p>"}),
+        ({"content": FORWARD}, {"body": NEW_FORWARD}),
+        (
+            _old_files({"title": "a.pdf", "objectUrl": "https://files.invalid/a.pdf"}),
+            {"files": [FILE], "body": '<p>secret text 1</p><attachment id="x"></attachment>'},
+        ),
+        # A link to a message elsewhere, and a recording: in teams-cli's list, with no address.
+        (_old_files({"title": "x", "fileType": "deeplink"}, {"fileName": "y"}), {}),
+        (
+            {"properties": {"deletetime": "1796116020500"}, "version": "1796116020500"},
+            {
+                "type": "deleted",
+                "body": "",
+                "deletedDateTime": "2026-12-01T09:07:00.5Z",
+                "lastModifiedDateTime": "2026-12-01T09:07:00.5Z",
+            },
+        ),
+        (
+            # The edit is given to the minute; a later reaction moves the version alone.
+            {"properties": {"edittime": "1796115912345"}, "version": "1796115999000"},
+            {"edited": "2026-12-01 09:05", "lastModifiedDateTime": "2026-12-01T09:06:39Z"},
+        ),
+    ],
+)
+def test_quotes_forwards_files_and_times_agree_with_nothing_excused(old, new):
+    event = _compare({"messages": [_old(**old)]}, [_new(**new)])
+    assert event["outcome"] == "match" and "known" not in event
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "field"),
+    [
+        ({"content": QUOTE}, {"body": NEW_QUOTE.replace("earlier", "earl")}, "content_text"),
+        ({"content": QUOTE}, {"body": NEW_QUOTE.replace("Beta", "Gamma")}, "content_text"),
+        ({"content": FORWARD}, {"body": NEW_FORWARD.replace("passed", "handed")}, "content_text"),
+        # What version 2.8.1 gave for both.
+        ({"content": QUOTE}, {"body": '<attachment id="77"></attachment>'}, "content_text"),
+        ({"content": FORWARD}, {"body": '<attachment id="77"></attachment>'}, "content_text"),
+        (
+            _old_files({"title": "a.pdf", "objectUrl": "https://files.invalid/b.pdf"}),
+            {"files": [FILE]},
+            "files",
+        ),
+        (
+            {"properties": {"deletetime": "1796116020500"}},
+            {"type": "deleted", "body": "", "deletedDateTime": "2026-12-01T09:07:00.4Z"},
+            "deleted",
+        ),
+        ({"properties": {"edittime": "1796115912345"}}, {"edited": "2026-12-01 09:06"}, "edited"),
+    ],
+)
+def test_a_difference_in_a_quote_a_forward_a_file_or_a_time_is_a_mismatch(old, new, field):
+    event = _compare({"messages": [_old(**old)]}, [_new(**new)])
+    assert event["outcome"] == "mismatch" and event["fields"][field] == 1
+    assert "known" not in event
 
 
 @pytest.mark.parametrize(
     ("old", "new", "known"),
     [
-        (
-            {"content": QUOTE + "<p>agreed</p>"},
-            {"body": '<attachment id="77"></attachment><p>agreed</p>'},
-            {"quoted_text": 1},
-        ),
-        (
-            {"content": FORWARD + "<p>see this</p>"},
-            {"body": '<attachment id="77"></attachment><p>see this</p>'},
-            {"forwarded_text": 1},
-        ),
         ({"from": "28:app-1"}, {"fromId": ""}, {"app_sender": 1}),
         ({"messagetype": "Text"}, {}, {"text_or_html": 1}),
         (
@@ -178,15 +254,6 @@ QUOTE = '<blockquote itemtype="x/Reply" itemid="77"><strong>Beta, Bo</strong><p>
 def test_what_the_graph_cli_cannot_give_is_counted_apart(old, new, known):
     event = _compare({"messages": [_old(**old)]}, [_new(**new)])
     assert event["outcome"] == "match" and event["known"] == known
-
-
-@pytest.mark.parametrize("block", [QUOTE, FORWARD])
-def test_a_quote_does_not_excuse_other_text(block):
-    event = _compare(
-        {"messages": [_old(content=block + "<p>agreed</p>")]},
-        [_new(body='<attachment id="77"></attachment><p>refused</p>')],
-    )
-    assert event["outcome"] == "mismatch" and event["fields"] == {"content_text": 1}
 
 
 @pytest.mark.parametrize(

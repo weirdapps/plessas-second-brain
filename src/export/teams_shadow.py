@@ -10,10 +10,10 @@ Messages are compared as the store would hold them: each side's payload goes thr
 teams_export's own _persist_messages into a database in memory, and the rows are
 compared. raw_json is not: it is the payload, whose shape differs by design.
 
-What the Graph CLI cannot give (teams_graph's list) would make every quoted reply and
-every system message a mismatch and bury the real ones. Such a difference is counted
-apart, under `known`, and only where the rest of the field agrees: a quote excuses the
-quote, not the words after it.
+What the Graph CLI cannot give (teams_graph's list) would make every system message a
+mismatch and bury the real ones. Such a difference is counted apart, under `known`. A quoted
+or forwarded text, a file's address and the times of an edit or a delete are compared, and
+need version 2.12.0.
 
 The log holds ids, counts, field names and short hashes; never a text, name or address.
 
@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import sqlite3
 import subprocess
 import time
@@ -43,12 +42,10 @@ from src.export import teams_graph
 from src.export.graph_cli import GraphCliAuthRequired, GraphCliError, GraphCliUnsupported
 from src.export.teams_export import (
     _classify_chat_kind,
-    _is_deleted,
-    _message_text,
     _payload_message,
     _persist_messages,
+    _version_stamp,
 )
-from src.redact import redact_secrets
 
 CALL_TIMEOUT_S = 20.0
 MIN_CALL_S = 2.0
@@ -192,6 +189,18 @@ CREATE TABLE teams_messages (
 """
 
 
+def _files(message: dict) -> list[list[str]]:
+    """The name and the address of each file sent with a message. teams-cli also lists links
+    and recordings here, which have no address."""
+    files = (message.get("properties") or {}).get("files") or "[]"
+    files = json.loads(files) if isinstance(files, str) else files
+    return [
+        [f.get("title") or f.get("fileName"), f["objectUrl"]]
+        for f in files or []
+        if f.get("objectUrl")
+    ]
+
+
 def _messages(payload: Any) -> Rows:
     """The rows the sync would store for this payload, by upstream message id."""
     conn = sqlite3.connect(":memory:")
@@ -205,6 +214,7 @@ def _messages(payload: Any) -> Rows:
     rows: Rows = {}
     for r in stored:
         message = _payload_message(r["raw_json"])
+        properties = message.get("properties") or {}
         rows[r["teams_message_id"].split("::", 1)[1]] = {
             "sender_mri": r["sender_mri"],
             "sender_name": r["sender_display_name"] or None,
@@ -213,20 +223,15 @@ def _messages(payload: Any) -> Rows:
             "is_system": r["is_system"],
             "content_text": r["content_text"],
             "parent_message_id": r["parent_message_id"],
-            "deleted": _is_deleted(message),
-            "edited": bool((message.get("properties") or {}).get("edittime")),
-            "_html": r["content_html"],
+            "files": _files(message),
+            "version": _version_stamp(message),
+            "deleted": int(properties.get("deletetime") or 0),
+            # To the minute: the Graph CLI gives no seconds.
+            "edited": int(properties.get("edittime") or 0) // 60_000,
         }
     return rows
 
 
-_OLD_QUOTE = re.compile(
-    r'<blockquote\b[^>]*\bitemid="(\d+)"[^>]*>.*?</blockquote>', re.IGNORECASE | re.DOTALL
-)
-_OLD_FORWARD = re.compile(
-    r'<blockquote\b[^>]*\bitemtype="[^"]*/Forward"[^>]*>.*?</blockquote>', re.IGNORECASE | re.DOTALL
-)
-_NEW_QUOTE = re.compile(r'<attachment\b[^>]*\bid="(\d+)"[^>]*>(?:\s*</attachment>)?', re.IGNORECASE)
 _PERSON_TYPES = {"Text", "RichText/Html", "RichText/Media_Card"}
 
 
@@ -248,21 +253,7 @@ def _known(field: str, a: dict, b: dict) -> str | None:
         # Which of the two a message was sent as is not given; its markup decides here.
         return "text_or_html" if {a[field], b[field]} <= _PERSON_TYPES else None
     if field == "content_text":
-        if both_system:
-            return "event_content"
-        # A forwarded message leaves the same empty element as a quote, but teams-cli's
-        # gives no id to check it by.
-        left = _NEW_QUOTE.findall(b["_html"])
-        quoted, forwarded = _OLD_QUOTE.findall(a["_html"]), _OLD_FORWARD.findall(a["_html"])
-        if quoted and quoted == left:
-            old, why = _OLD_QUOTE, "quoted_text"
-        elif forwarded and len(forwarded) == len(left):
-            old, why = _OLD_FORWARD, "forwarded_text"
-        else:
-            return None
-        rest = (old.sub("", a["_html"]), _NEW_QUOTE.sub("", b["_html"]))
-        mine, theirs = (redact_secrets(_message_text(html)).strip() for html in rest)
-        return why if mine == theirs else None
+        return "event_content" if both_system else None
     return None
 
 

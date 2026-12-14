@@ -20,8 +20,7 @@ schema in camelCase and the same Exchange item ids, so the translation is a key
 rename plus a few verb-level emulations below. What it cannot answer faithfully raises
 GraphCliUnsupported, and the dispatcher sends that call to outlook-cli instead:
 
-  - calendar verbs: the Graph CLI's event read leaves out IsCancelled, SeriesMasterId,
-    Type and IsAllDay, which the calendar sync stores;
+  - calendar verbs: calendar_graph.py reads them, for the SB_CAL_BACKEND shadow only;
   - get-mail --body none: outlook-cli answers it with the attachment list embedded,
     and the Graph read has none, so an empty list would read as "no attachments";
   - a listing whose fields go beyond the native ones and which is larger than

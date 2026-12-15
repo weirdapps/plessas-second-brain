@@ -122,6 +122,19 @@ def _page_key(path: str | None, url: str | None) -> str:
     return (path or unquote(urlparse(url or "").path)).lower()
 
 
+def _holds_in_order(graph_text: str, old_text: str) -> bool:
+    """Every non-empty line of the old reader's text appears in Graph's text, in order.
+
+    Graph also returns the text of web-part buttons and links, which the old reader
+    skips; that extra text is allowed (owner decision 2026-12-15)."""
+    lines = iter(line.strip() for line in graph_text.splitlines())
+    return all(
+        any(line == want for line in lines)
+        for want in (w.strip() for w in old_text.splitlines())
+        if want
+    )
+
+
 def _compare_page(url: str, path: str | None, title: str | None, html: str | None) -> dict:
     from src.extract.html_text import html_to_text
 
@@ -138,9 +151,12 @@ def _compare_page(url: str, path: str | None, title: str | None, html: str | Non
             html_to_text(html or "").strip(),
         ),
     }
-    diffs = [
-        kind for i, kind in enumerate(KINDS["page"]) if sides[GRAPH][i] != sides[SHAREPOINT][i]
-    ]
+    same = (
+        sides[GRAPH][0] == sides[SHAREPOINT][0],
+        sides[GRAPH][1] == sides[SHAREPOINT][1],
+        _holds_in_order(sides[GRAPH][2], sides[SHAREPOINT][2]),
+    )
+    diffs = [kind for kind, ok in zip(KINDS["page"], same, strict=True) if not ok]
     return {
         "outcome": "mismatch" if diffs else "match",
         "diffs": diffs,

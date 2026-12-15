@@ -11,6 +11,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 
+from src.export import directory_shadow
 from src.export.teams_cli import TeamsCliAuthRequired, TeamsCliError, run_teams_cli
 from src.store import person_identity
 
@@ -43,6 +44,7 @@ def resolve_mris(conn: sqlite3.Connection, max_per_run: int = 50) -> dict:
     resolved = 0
     perm_fail = 0
     retry_fail = 0
+    answers = []  # (mri, payload) of this run, for the directory shadow
 
     for row in distinct:
         mri = row["sender_mri"]
@@ -50,6 +52,7 @@ def resolve_mris(conn: sqlite3.Connection, max_per_run: int = 50) -> dict:
 
         try:
             payload = run_teams_cli(["resolve-mri", mri])
+            answers.append((mri, payload))
             email = payload.get("email")
             display_name = payload.get("displayName") or display
 
@@ -117,6 +120,7 @@ def resolve_mris(conn: sqlite3.Connection, max_per_run: int = 50) -> dict:
     link_senders(conn)
 
     conn.commit()
+    directory_shadow.after_mris(answers)
     return {
         "resolved": resolved,
         "permanent_fail": perm_fail,

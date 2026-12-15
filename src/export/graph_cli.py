@@ -141,6 +141,34 @@ def _run(args: list[str], timeout_sec: int, unwrap: bool = True) -> Any:
     return out
 
 
+def failure(e: Exception) -> dict:
+    """A failed shadow read as a log may hold it: its kind and exit code, never its text,
+    which can name a person, a site or a file. `unavailable`: the Graph CLI cannot run at
+    all (signed out, or not installed), so nothing was compared."""
+    outcome = "error"
+    if isinstance(e, GraphCliAuthRequired):
+        outcome, reason = "unavailable", "auth"
+    elif isinstance(e, GraphCliUnsupported):
+        outcome, reason = "unavailable", "missing"
+    elif isinstance(e, GraphCliError):
+        if e.exit_code == 4:
+            reason = "temporary"  # a timeout, throttling or a 5xx, after the CLI's retries
+        elif "403" in e.stderr:
+            reason = "access"
+        elif "404" in e.stderr or "not found" in e.stderr.lower() or "NotFound" in e.stderr:
+            reason = "not_found"
+        else:
+            reason = "error"
+    elif isinstance(e, subprocess.TimeoutExpired):
+        reason = "timeout"
+    else:
+        reason = "unexpected"
+    event: dict[str, Any] = {"outcome": outcome, "reason": reason, "error": type(e).__name__}
+    if isinstance(e, GraphCliError):
+        event["exit_code"] = e.exit_code
+    return event
+
+
 def _pascal(value: Any) -> Any:
     if isinstance(value, dict):
         return {

@@ -975,6 +975,9 @@ src/
     whatsapp_export.py         `whatsapp-sync` step 1: the pushed snapshot into the WhatsApp tables
     sharepoint_fetcher.py      SharePoint link fetch and host classification
     sharepoint_cli.py          sharepoint-cli subprocess wrapper (cookie session, not bearer)
+    sharepoint_shadow.py       SB_SP_SHADOW: a fetched file or page read again through the Graph CLI and compared
+    directory_shadow.py        SB_DIR_SHADOW: directory lookups and MRI resolutions asked again through the Graph CLI
+    shadow_report.py           `sharepoint-backend-report`, `directory-backend-report`: those comparisons in numbers
     sharepoint_repair.py       Repairs what old faults left in sharepoint_links; lists what the tenant refuses
     sharepoint_shells.py       `sharepoint-shells`: forgets the hollow documents an old fetch left
     state.py                   Atomic staging writes and the Outlook sync cursor

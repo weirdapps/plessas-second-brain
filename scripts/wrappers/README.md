@@ -237,8 +237,77 @@ name.
 A channel is compared on the 20 threads teams-cli gives, against 50 of the Graph CLI's,
 whose order is not quite the same. A thread that is not among the 50 is a mismatch.
 
-Not compared: `raw_json` (its shape differs by design), reactions, MRI resolution and the
-directory lookup.
+Not compared: `raw_json` (its shape differs by design) and reactions. MRI resolution and the
+directory lookup have their own shadow, `SB_DIR_SHADOW` below.
+
+## SharePoint shadow (`SB_SP_SHADOW`)
+
+`process-sharepoint` reads SharePoint through sharepoint-cli: `get` for a file and `page` for
+an intranet page. With `SB_SP_SHADOW=1`, each read sharepoint-cli has just done is read again
+through the Graph CLI (`GRAPH_CLI_PATH`), and the two are compared
+(`src/export/sharepoint_shadow.py`). A file: `files info` for its name and `files download`
+into a temporary directory that is deleted, compared on name, size and sha256 (`name`, `size`,
+`hash`). A page: `sites pages read --format html`, compared as the store keeps it: title,
+lower-cased decoded path, and the text `html_to_text` makes of it (`title`, `path`, `text`).
+sharepoint-cli's answer is what is stored, and a read it failed is not repeated.
+
+It is off by default and writes nothing to `brain.db`. A process compares at most
+`SB_SP_SHADOW_MAX` reads (default 5), each Graph call within 30 s, and none after a timeout, a
+lost login or a missing Graph CLI. The time it takes counts against the pass's
+`--deadline-s`, so at most a few links a night move to the next run. One line per read goes to
+`data/sharepoint_backend_events.jsonl`: verb, outcome, kinds of difference, sizes and short
+hashes; links, names, titles and text are hashed.
+
+To turn it on for the nightly attachment pass, add a drop-in and reload:
+
+```ini
+# ~/.config/systemd/user/sb-attachments.service.d/sharepoint-shadow.conf
+[Service]
+Environment=SB_SP_SHADOW=1 GRAPH_CLI_PATH=<absolute path of the Graph CLI>
+```
+
+```bash
+systemctl --user daemon-reload
+./brain sharepoint-backend-report --since <date>
+```
+
+The `sharepoint_index` tool's refetch reads through the same fetcher, but in the MCP server's
+process, which this drop-in does not reach: it is not compared. Delete the drop-in to switch it
+off.
+
+## Directory shadow (`SB_DIR_SHADOW`)
+
+Two reads ask the organisation's directory through teams-cli: `lookup-users`, which
+`directory-sync` stores in `directory_entries`, and `resolve-mri`, which the Teams sync's step 4
+uses to map a sender's MRI to an address and a name. With `SB_DIR_SHADOW=1` a sample of each is
+asked again through the Graph CLI's `org users` (by address, and by the MRI's object id) and
+compared field by field as the store holds them (`src/export/directory_shadow.py`): status,
+object id, name, title, department, office, company, account enabled, and the manager's address
+and name; for an MRI, status, address and name. Graph CLI 2.12.0 does not give the manager's
+job title, so a title teams-cli gives is counted apart, as the known difference
+`manager_title_absent_on_graph`; the next stage needs a decision on it.
+
+It is off by default and writes nothing to `brain.db`. One Graph call per lookup chunk and one
+per Teams run, each within 20 s; a process compares at most `SB_DIR_SHADOW_MAX` addresses
+(default 20) and `SB_DIR_SHADOW_MRI_MAX` resolutions (default 5), and none after a timeout, a
+lost login or a missing Graph CLI. Answers teams-cli failed are not asked again. One line per
+entry goes to `data/directory_backend_events.jsonl`, the entry named by a short hash: no
+address and no name.
+
+Both reads run in `sb-teams-sync`, so one drop-in covers them:
+
+```ini
+# ~/.config/systemd/user/sb-teams-sync.service.d/directory-shadow.conf
+[Service]
+Environment=SB_DIR_SHADOW=1 GRAPH_CLI_PATH=<absolute path of the Graph CLI>
+```
+
+```bash
+systemctl --user daemon-reload
+./brain directory-backend-report --since <date>
+```
+
+Delete the drop-in to switch it off.
 
 ## Verifying a change
 

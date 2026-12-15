@@ -292,6 +292,37 @@ def cmd_teams_backend_report(args) -> int:
     return 0
 
 
+def _read_shadow_report(args, events: str, differences: str) -> int:
+    """Print what a read shadow found, from data/<events>. Reads the file only."""
+    import json
+    from datetime import UTC, datetime
+
+    from src import config
+    from src.export.shadow_report import render, summarise
+
+    since = None
+    if args.since:
+        since = datetime.fromisoformat(args.since.replace("Z", "+00:00"))
+        since = since if since.tzinfo else since.replace(tzinfo=UTC)
+    summary = summarise(args.path or config.DATA_ROOT / events, differences, since)
+    print(json.dumps(summary, indent=2) if args.json else render(summary))
+    return 0
+
+
+def cmd_sharepoint_backend_report(args) -> int:
+    """The SharePoint shadow's comparisons, from data/sharepoint_backend_events.jsonl."""
+    from src.export.sharepoint_shadow import EVENTS
+
+    return _read_shadow_report(args, EVENTS, "diffs")
+
+
+def cmd_directory_backend_report(args) -> int:
+    """The directory shadow's comparisons, from data/directory_backend_events.jsonl."""
+    from src.export.directory_shadow import EVENTS
+
+    return _read_shadow_report(args, EVENTS, "fields")
+
+
 def cmd_mail_reconcile(args):
     """List the Outlook messages the store lacks; on the producer, stage them again.
 
@@ -2091,6 +2122,8 @@ READ_ONLY_COMMANDS = frozenset(
         "attachment-backend-report",
         "calendar-backend-report",
         "teams-backend-report",
+        "sharepoint-backend-report",
+        "directory-backend-report",
         # The MCP tools read through the read-only connection; sharepoint_index's
         # refetch, the one that writes, refuses on a replica itself, as on the server.
         "tool",
@@ -2521,6 +2554,24 @@ def main():
     )
     parser_tbr.add_argument("--json", action="store_true", help="The summary as JSON")
     parser_tbr.set_defaults(func=cmd_teams_backend_report)
+
+    for name, func, what in (
+        ("sharepoint-backend-report", cmd_sharepoint_backend_report, "SharePoint"),
+        ("directory-backend-report", cmd_directory_backend_report, "directory"),
+    ):
+        parser_rep = subparsers.add_parser(
+            name,
+            help=f"Count the {what} shadow's matches, mismatches and Graph errors (reads only)",
+        )
+        parser_rep.add_argument("--since", default=None, help="Only events from this ISO time")
+        parser_rep.add_argument(
+            "--path",
+            type=Path,
+            default=None,
+            help=f"Events file (default: <data>/{what.lower()}_backend_events.jsonl)",
+        )
+        parser_rep.add_argument("--json", action="store_true", help="The summary as JSON")
+        parser_rep.set_defaults(func=func)
 
     parser_stubs = subparsers.add_parser(
         "retry-stubs",

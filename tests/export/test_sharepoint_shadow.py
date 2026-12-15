@@ -185,6 +185,37 @@ def test_markup_that_makes_the_same_text_is_a_match(monkeypatch):
     assert _events()[0]["outcome"] == "match"
 
 
+def test_web_part_text_graph_adds_around_the_old_text_is_a_match(monkeypatch):
+    """Graph also returns the text of web-part buttons and links; the page passes when every
+    line the old reader saw is there, in order (owner decision 2026-12-15)."""
+    monkeypatch.setenv("SB_SP_SHADOW", "1")
+    html = (
+        '<div><a href="https://example.com/x">Open the app</a><h2>Launch day</h2>'
+        "<button>Share</button><p>The new app goes live on Monday.</p>"
+        '<a href="https://example.com/y">Read more</a></div>'
+    )
+    _page(Graph(html=html))
+    (event,) = _events()
+    assert event["outcome"] == "match"
+    assert event["text_chars"]["graph"] > event["text_chars"]["sharepoint-cli"]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<div><h2>Launch day</h2></div>",
+        "<div><p>The new app goes live on Monday.</p><h2>Launch day</h2></div>",
+    ],
+    ids=["a line missing", "lines out of order"],
+)
+def test_graph_text_that_lacks_the_old_text_is_a_mismatch(monkeypatch, html):
+    monkeypatch.setenv("SB_SP_SHADOW", "1")
+    _page(Graph(html=html))
+    (event,) = _events()
+    assert event["outcome"] == "mismatch"
+    assert event["diffs"] == ["text"]
+
+
 @pytest.mark.parametrize(
     ("graph", "kinds"),
     [

@@ -292,3 +292,17 @@ def test_resolve_mris_never_selects_a_sender_that_is_not_a_person(db, mri):
 
     assert result == {"resolved": 0, "permanent_fail": 0, "retryable_fail": 0}
     assert db.execute("SELECT COUNT(*) FROM teams_mri_resolution").fetchone()[0] == 0
+
+
+def test_resolve_mris_hands_its_resolutions_to_the_directory_shadow(db, monkeypatch):
+    """SB_DIR_SHADOW: the run's resolutions go to src/export/directory_shadow.py, once."""
+    from src.export import directory_shadow
+
+    _seed_chat_with_message(db)
+    payload = {"id": "aaaa-1111", "email": "novak@example.com", "displayName": "Novak, Maria"}
+    with (
+        patch("src.extract.teams_mri.run_teams_cli", return_value=payload),
+        patch.object(directory_shadow, "after_mris") as shadow,
+    ):
+        resolve_mris(db)
+    shadow.assert_called_once_with([("8:orgid:aaaa-1111", payload)])

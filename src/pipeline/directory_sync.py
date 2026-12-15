@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from src.config import USER_EMAIL_PATTERN
+from src.export import directory_shadow
 from src.export.teams_cli import TeamsCliAuthRequired, TeamsCliError, run_teams_cli
 from src.pipeline import EXIT_REAUTH
 from src.store import directory
@@ -77,7 +78,9 @@ def run(args) -> int:
                 _report(totals)
                 print(f"Directory: teams-cli lookup-users failed: {e}", file=sys.stderr)
                 return 1
-            counts = directory.store_lookups(conn, (answer or {}).get("users", []))
+            users = (answer or {}).get("users", [])
+            counts = directory.store_lookups(conn, users)
+            directory_shadow.after_lookup(users)
             for key in totals:
                 totals[key] += counts[key]
         _report(totals)

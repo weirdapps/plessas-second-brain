@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
+from src.export import sharepoint_shadow
 from src.export.sharepoint_cli import (
     SharepointCliAuthRequired,
     SharepointCliError,
@@ -276,13 +277,15 @@ def fetch_sharepoint_page(url: str, managed_host: str | None = None) -> Sharepoi
         return SharepointPageResult(url=url, status=refused, error_message=message)
     try:
         raw = run_sharepoint_cli(["page", url], host=host)
-        return SharepointPageResult(
+        result = SharepointPageResult(
             url=url,
             status="ok",
             path=raw.get("path"),
             title=raw.get("title"),
             html=raw.get("html") or "",
         )
+        sharepoint_shadow.after_page(url, result.path, result.title, result.html)
+        return result
     except SharepointCliAuthRequired as err:
         return SharepointPageResult(url=url, status="auth-required", error_message=str(err))
     except SharepointCliError as err:
@@ -349,6 +352,7 @@ def fetch_sharepoint_link(
         tmp_path.unlink(missing_ok=True)
         return SharepointFetchResult(url=url, status="exception", error_message=str(err))
 
+    sharepoint_shadow.after_get(url, final_path, final_path.name)
     return SharepointFetchResult(
         url=url,
         status="ok",

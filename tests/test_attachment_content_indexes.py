@@ -386,3 +386,21 @@ def test_a_large_batch_of_new_attachments_is_fetched_in_chunks(db, embedded):
 
     assert embeddings.build_index(db) == 1_200
     assert seen == [f"title: f{i}.pdf | text: s{i}" for i in range(1_200)]
+
+
+# --- Phase 1's copy of a file already read ----------------------------------------------------
+
+
+def test_the_reuse_lookup_starts_from_the_file_hash(db):
+    """Driven from idx_attachment_content_llm_status, the lookup walked every summarised row and
+    read its text for the garbled-OCR test before it compared the hash: about 90 s an attachment
+    on the producer (2026-12-16), so the nightly text pass read 11 files in its 15 minutes."""
+    from src.extract.attachment_pipeline import _REUSABLE_SQL
+
+    plan = db.execute("EXPLAIN QUERY PLAN " + _REUSABLE_SQL, ("x", 1)).fetchall()
+    first = next(row[3] for row in plan if row[3].startswith(("SEARCH", "SCAN")))
+    assert "idx_attachments_sha256" in first, _plan_rows(plan)
+
+
+def _plan_rows(plan) -> str:
+    return " | ".join(row[3] for row in plan)

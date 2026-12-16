@@ -200,11 +200,14 @@ def _build_mime_type_conditions(file_type: str | None) -> tuple[str, list]:
 # extractor (a zip the old code never unpacked, a converter a host lacked), and a copy that
 # inherited it would never meet the current one; reading it again costs no model call. Nor is a
 # text marked as Greek read as Latin look-alikes passed on: today's OCR may read it right.
+# CROSS JOIN keeps attachments the outer loop, so the hash index picks the few rows with these
+# bytes. Left to choose, SQLite started from the llm_status index and read the text of every
+# summarised row for the OCR test: about 90 s an attachment on the producer (2026-12-16).
 _REUSABLE_SQL = f"""
     SELECT ac.extracted_text, ac.extraction_method, ac.extraction_status,
            ac.extraction_error, ac.summary, ac.language, ac.llm_status
     FROM attachments a
-    JOIN attachment_content ac ON ac.attachment_id = a.id
+    CROSS JOIN attachment_content ac ON ac.attachment_id = a.id
     WHERE a.sha256 = ? AND a.id != ?
       AND NOT COALESCE({NOT_FULLY_READ_SQL}, 0)
       AND NOT {OCR_GARBLED_SQL}

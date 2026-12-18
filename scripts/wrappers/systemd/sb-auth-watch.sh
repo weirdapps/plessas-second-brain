@@ -106,7 +106,7 @@ log() { echo "$(ts) — $*" >> "$LOG"; }
 # not one. So each job now starts only when none of them is running, and is waited
 # on until it has finished, for at most RESTORE_WAIT_S, before the next. A job that
 # overruns is left running and the next one starts beside it: bounded, never stuck.
-RESTORE_UNITS=(sb-daily-sync.service sb-outlook-sync.service sb-calendar-sync.service sb-teams-sync.service sb-attachments.service)
+RESTORE_UNITS=(sb-daily-sync.service sb-outlook-sync.service sb-calendar-sync.service sb-teams-sync.service sb-news-sync.service sb-conversation-sync.service sb-attachments.service)
 
 _polls() {   # how many RESTORE_POLL_S fit in RESTORE_WAIT_S, rounded up
   awk -v w="$RESTORE_WAIT_S" -v p="$RESTORE_POLL_S" \
@@ -679,6 +679,9 @@ job_ids() {
     # sb-outlook-sync's pre-flight. From the pre-flight the unit is already
     # activating, and systemd merges this start into that job.
     sb-outlook-sync.sh)     label="com.plessas.second-brain.sync"          unit="sb-outlook-sync.service" ;;
+    # VPS-only jobs: no launchd label, so on a Mac they are not restored.
+    sb-news-sync.sh)         unit="sb-news-sync.service" ;;
+    sb-conversation-sync.sh) unit="sb-conversation-sync.service" ;;
   esac
 }
 
@@ -788,12 +791,16 @@ fire_attachments=0
 # lapse cost four hours of mail instead of minutes — and the overnight schedule
 # (22:00 -> 01:00 -> 07:00) can stretch that to nine.
 fire_outlook_sync=0
+# News and conversation sync gate on needs_gcloud_reauth too, and were left to their next
+# slot: on 2026-12-17 news went 4h 1m without a good run against a 3h allowance.
+fire_news=0
+fire_conversation=0
 restored=""
 
 if [ "$GCLOUD_WAS_BLOCKED" = "1" ] && [ ! -f "$GCLOUD_SENTINEL" ]; then
   log "auth-trigger: gcloud ADC restored — queueing all gcloud-gated jobs"
   fire_daily=1; fire_calendar=1; fire_teams=1; fire_attachments=1
-  fire_outlook_sync=1
+  fire_outlook_sync=1; fire_news=1; fire_conversation=1
   restored="$restored gcloud"
 fi
 if [ "$OUTLOOK_WAS_BLOCKED" = "1" ] && [ ! -f "$SENTINEL" ]; then
@@ -838,15 +845,17 @@ if [ "$fire_outlook_sync" = "0" ] && [ ! -f "$SENTINEL" ] && [ ! -f "$GCLOUD_SEN
   restored="$restored outlook-owed"
 fi
 
-if [ "$fire_daily$fire_calendar$fire_teams$fire_attachments$fire_outlook_sync" != "00000" ]; then
+if [ "$fire_daily$fire_calendar$fire_teams$fire_attachments$fire_outlook_sync$fire_news$fire_conversation" != "0000000" ]; then
   echo "$(ts) — === auth-watch restoration trigger ===" >> "$TRIGGERED_LOG"
   # In the order the restore starts them: the daily sync, then mail, calendar,
-  # Teams, and the attachment pass last.
+  # Teams, news, conversations, and the attachment pass last.
   restore=()
   [ "$fire_daily" = "1" ]        && restore+=(sb-daily-sync.sh)
   [ "$fire_outlook_sync" = "1" ] && restore+=(sb-outlook-sync.sh)
   [ "$fire_calendar" = "1" ]     && restore+=(sb-calendar-sync.sh)
   [ "$fire_teams" = "1" ]        && restore+=(sb-teams-sync.sh)
+  [ "$fire_news" = "1" ]         && restore+=(sb-news-sync.sh)
+  [ "$fire_conversation" = "1" ] && restore+=(sb-conversation-sync.sh)
   [ "$fire_attachments" = "1" ]  && restore+=(sb-attachment-pass.sh)
   # Without systemd-run (a Mac, or a refusal), every job starts at once, as before.
   if ! hand_off_restore "${restored# }" "${restore[@]}"; then

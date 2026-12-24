@@ -35,10 +35,13 @@ def test_the_name_in_the_summary_and_the_subject_in_the_body_is_a_whole_match(tm
 
     results = query_by_keyword(conn, "Okapides apple pay", limit=10)
 
-    assert [r["email_id"] for r in results] == [1]
+    # The one whole match leads; the one-word rows only top up the page after it.
+    assert results[0]["email_id"] == 1
     assert results[0]["source"] == "mixed"
     assert not results[0].get("partial_match")
     assert "<b>apple</b>" in results[0]["snippet"]
+    assert sorted(r["email_id"] for r in results[1:]) == [2, 3]
+    assert all(r["partial_match"] for r in results[1:])
 
 
 def test_a_single_field_match_still_ranks_ahead_of_a_mixed_one(tmp_path):

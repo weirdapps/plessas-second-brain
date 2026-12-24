@@ -896,10 +896,10 @@ def search_emails(
 ) -> RowsResult:
     """Find emails, standalone documents and news articles (they share one table) by keyword or by meaning.
 
-    Keyword mode wants every word but stopwords (the, what, και, για); when no row
-    holds them all it falls back to any meaningful word and flags those rows
-    partial_match. One email per thread (a subject match shows its newest);
-    thread_matches counts the thread's other matches, which get_item reads.
+    Keyword mode wants every word but stopwords (the, what, και, για); when fewer
+    rows than `limit` hold them all, rows with any meaningful word fill the rest,
+    after them, flagged partial_match. One email per thread (a subject match shows
+    its newest); thread_matches counts the thread's other matches, which get_item reads.
     Ranked by relevance and recency; one row is a report's editions, one
     subject's documents or a file's copies (`older_editions`); names match in
     Latin or Greek.

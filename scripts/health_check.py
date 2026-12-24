@@ -307,6 +307,9 @@ SYSTEMD_UNITS = {
 SYSTEMD_SERVICES = {
     "sb-mcp.service": "MCP server over HTTP",
     "telegram-brain.service": "Telegram brain bot",
+    # A Mac producer's reverse tunnel, so readers left on the old host reach the MCP server here.
+    # Always on like the two above; where it is not installed nothing lists it.
+    "sb-mcp-tunnel.service": "MCP tunnel to the readers' host",
 }
 
 IS_MACOS = sys.platform == "darwin"

@@ -199,10 +199,10 @@ def _any_token_fts5_query(keyword: str, names: NameForms | None = None) -> str |
 def fts5_query_variants(keyword: str, names: NameForms | None = None) -> list[tuple[str, bool]]:
     """(MATCH expression, partial) pairs to try in order: every token, then any.
 
-    A caller stops at the first variant that returns rows and flags those rows
-    with partial_match when the variant is the any-token one. `names`
-    (cross_script.name_forms of the store searched) adds each name word's forms in
-    the other script.
+    A caller stops at the first variant that returns rows, or (the email searches)
+    tops a short page up from the next, and flags the rows of the any-token one
+    with partial_match. `names` (cross_script.name_forms of the store searched)
+    adds each name word's forms in the other script.
     """
     variants = [(_sanitize_fts5_query(keyword, names), False)]
     loose = _any_token_fts5_query(keyword, names)
@@ -521,32 +521,63 @@ def query_by_keyword(
         series of dated subjects, a set of unthreaded documents of one subject, or
         one file mailed to several threads, with older_editions and editions. A row
         with no summary of its own (a document) carries its attachment's.
-        BRAIN_QUERY_RANKING=relevance keeps the stage waterfall (_keyword_waterfall). When no row carries
-        every token, rows matching any meaningful token come back instead, each
-        flagged partial_match. Each row carries the envelope
+        BRAIN_QUERY_RANKING=relevance keeps the stage waterfall (_keyword_waterfall). When fewer
+        rows than `limit` carry every token, rows matching any meaningful token fill
+        the rest of the page after them, each flagged partial_match, none repeating
+        an email, an edition or a thread already shown. Each row carries the envelope
         (src/store/envelope.py), matched_in repeating source.
     """
     visible = visible_sql(conn, "e.id", include_news, include_automation, classes)
     fused = ranking.fused_ranking() and not probe
+    page: list[dict] = []
+    # What the page already shows, so a later variant adds no row of it: its emails,
+    # their older editions, and their threads.
+    shown_ids: set[int] = set()
+    shown_threads: set[str] = set()
     for expression, partial in fts5_query_variants(keyword, name_forms(conn)):
+        room = limit - len(page)
+        if room <= 0:
+            break
+        # The any-word variant matches every full match again: ask for enough to fill
+        # the page after they are dropped.
+        want = limit + len(page) if page else limit
         if fused:
             results, thread_of = _keyword_fused(
-                conn, expression, limit, search_content_only, visible, keyword
+                conn, expression, want, search_content_only, visible, keyword
             )
         else:
             results, thread_of = _keyword_waterfall(
-                conn, expression, limit, search_content_only, visible
+                conn, expression, want, search_content_only, visible
             )
-        if results and probe:
+        if page:
+            results = [
+                r
+                for r in results
+                if r["email_id"] not in shown_ids
+                and thread_of.get(r["email_id"]) not in shown_threads
+                and not shown_ids.intersection(r.get("editions") or ())
+            ]
+        results = results[:room]
+        if not results:
+            continue
+        for r in results:
+            shown_ids.add(r["email_id"])
+            shown_ids.update(r.get("editions") or ())
+            if r["email_id"] in thread_of:
+                shown_threads.add(thread_of[r["email_id"]])
+        if probe:
             for r in results:
                 r.pop("content_id", None)
-            return with_source_class(conn, _mark_partial(results, partial))
-        if results:
+        else:
             _count_thread_matches(conn, expression, results, thread_of, search_content_only)
             _attachment_snippets(conn, expression, results)
-            document_summaries(conn, results)
-            return envelope.emails(conn, with_source_class(conn, _mark_partial(results, partial)))
-    return []
+        page.extend(_mark_partial(results, partial))
+    if not page:
+        return []
+    if probe:
+        return with_source_class(conn, page)
+    document_summaries(conn, page)
+    return envelope.emails(conn, with_source_class(conn, page))
 
 
 def _attachment_snippets(conn: sqlite3.Connection, expression: str, rows: list[dict]) -> None:
@@ -1384,23 +1415,26 @@ def query_combined(
         )
         params.append(f"%{topic_normalized}%")
 
-    # Keyword filter (FTS5): emails, key facts, and attachment content
+    # Keyword filter (FTS5): emails, key facts, and attachment content. Every word
+    # first; when that leaves the page short, any meaningful word fills the rest,
+    # flagged partial_match (fts5_query_variants), so a dated listing is not cut to
+    # the few rows that hold every word.
+    keyword_clause = ""
+    variants: list[tuple[str | None, bool]] = [(None, False)]
     if keyword:
-        safe_kw = _sanitize_fts5_query(keyword)
         or_branches = [
             "e.id IN (SELECT rowid FROM emails_fts WHERE emails_fts MATCH ?)",
             "e.id IN (SELECT email_id FROM key_facts kf WHERE kf.id IN (SELECT rowid FROM"
             f" key_facts_fts WHERE fact_f MATCH ?) AND {not_boilerplate_sql(conn)})",
         ]
-        params.extend([safe_kw, safe_kw])
         if _has_attachment_fts(conn):
             or_branches.append(
                 "e.id IN (SELECT a.email_id FROM attachments a "
                 "JOIN attachment_content ac ON ac.attachment_id = a.id "
                 "WHERE ac.id IN (SELECT rowid FROM attachment_content_fts WHERE attachment_content_fts MATCH ?))"
             )
-            params.append(safe_kw)
-        where_clauses.append("(" + " OR ".join(or_branches) + ")")
+        keyword_clause = "(" + " OR ".join(or_branches) + ")"
+        variants = list(fts5_query_variants(keyword))
 
     # Date range filter
     # date_received is UTC and the bounds are Athens days or instants (utc_bound): compared
@@ -1415,6 +1449,9 @@ def query_combined(
             params.append(bound)
 
     where_clauses.append(visible_sql(conn, "e.id", include_news, include_automation, classes))
+    if keyword_clause:
+        where_clauses.append(keyword_clause)
+    where_clauses.append("e.id NOT IN (SELECT value FROM json_each(?))")
 
     # The newest `limit` matching emails are picked first, then their topics are
     # joined: grouping every match by topic before the LIMIT sorted them all.
@@ -1441,10 +1478,18 @@ def query_combined(
         ORDER BY e.date_received DESC
     """
     )
-    params = cte_params + params + [limit]
-
-    cursor = conn.execute(query, params)
-    return envelope.emails(conn, with_source_class(conn, [dict(row) for row in cursor.fetchall()]))
+    rows: list[dict] = []
+    for expression, partial in variants:
+        room = limit - len(rows)
+        if room <= 0:
+            break
+        matches = [expression] * keyword_clause.count("MATCH ?")
+        taken = json.dumps([r["email_id"] for r in rows])
+        found = [
+            dict(row) for row in conn.execute(query, cte_params + params + matches + [taken, room])
+        ]
+        rows.extend(_mark_partial(found, partial))
+    return envelope.emails(conn, with_source_class(conn, rows))
 
 
 def meeting_prep(

@@ -210,8 +210,11 @@ def two_cards():
 def test_every_word_is_still_required(two_cards):
     rows = query_by_keyword(two_cards, "κάρτες πληρωμή")
 
-    assert [row["email_id"] for row in rows] == [2]
+    # The row holding every word comes first and alone unflagged; a short page is
+    # topped up after it with rows holding some, flagged partial_match.
+    assert rows[0]["email_id"] == 2
     assert not rows[0].get("partial_match")
+    assert all(row["partial_match"] for row in rows[1:])
 
 
 def test_the_any_word_fallback_uses_the_stems_too(two_cards):

@@ -23,7 +23,8 @@ set -uo pipefail
 umask 077
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-VPS="${SB_TRANSCRIPTS_VPS:-vps}"
+# The producer is the mini since wave 1 (2026-12-24); SB_TRANSCRIPTS_VPS=vps reaches the old one.
+VPS="${SB_TRANSCRIPTS_VPS:-mini}"
 # The transport, overridable so a test can stand in for it by name. A stub put on
 # PATH is not enough: the PATH line above puts the real binaries first.
 SSH="${SB_TRANSCRIPTS_SSH:-ssh}"

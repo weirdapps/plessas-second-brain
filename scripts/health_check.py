@@ -1749,7 +1749,12 @@ def check_calendar(db):
 def check_conversations(db):
     total = db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
     turns = db.execute("SELECT COUNT(*) FROM conversation_turns").fetchone()[0]
-    latest = db.execute("SELECT MAX(started_at) FROM conversations").fetchone()[0]
+    # The newest turn the store holds, not the newest session start: the owner works in
+    # sessions continued across compactions, which regrow in place (2026-12-28: "2d 1h
+    # STALE" over two days of loaded work). A broken export freezes ended_at too.
+    latest = db.execute("SELECT MAX(COALESCE(ended_at, started_at)) FROM conversations").fetchone()[
+        0
+    ]
 
     age = _age(latest)
 

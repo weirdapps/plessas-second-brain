@@ -52,7 +52,7 @@ os.execv(sys.argv[1], sys.argv[1:])' /bin/zsh "$0" "$@"
   export DOCPUSH_MATERIALIZE_ON=unavailable
 fi
 
-VPS="${SB_DOCS_VPS:-vps}"
+VPS="${SB_DOCS_VPS:-mini}"  # wave 6: the VPS is a hop; nothing is pushed there
 # Overridable so a test can stand in for the transport by name (a stub on PATH is not
 # enough: the PATH line above puts Homebrew and /usr/bin first).
 SSH="${SB_DOCS_SSH:-ssh}"

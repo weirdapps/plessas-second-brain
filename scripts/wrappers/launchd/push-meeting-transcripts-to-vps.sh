@@ -22,7 +22,7 @@ set -uo pipefail
 umask 077
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-VPS="${SB_TX_VPS:-vps}"
+VPS="${SB_TX_VPS:-mini}"  # wave 6: the VPS is a hop; nothing is pushed there
 # By name so a test can stand in for each (a PATH stub would be passed over: see above).
 SSH="${SB_TX_SSH:-ssh}"
 # Homebrew rsync by name: the system openrsync failed deltas past 4 GiB on this Mac.
